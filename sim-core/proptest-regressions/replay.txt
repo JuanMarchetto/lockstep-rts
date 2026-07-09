@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 906619cf55438e692e48eb512b9786a8232829c6d94a2a692e7e42843fb1cdb2 # shrinks to r = Replay { header: ReplayHeader { sim_version: 0, seed: 0, map_w: 64, map_h: 64, n_units: 30, n_players: 1, tick_rate: 20, n_ticks: 1 }, records: [] }
