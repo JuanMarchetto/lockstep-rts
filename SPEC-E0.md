@@ -26,7 +26,7 @@ lockstep-rts/
 
 - Unidad de mundo: **1.0 = 1 tile**. Mapa E0: 64×64 tiles, llano, sin obstáculos.
 - Velocidad en tiles/tick. Tick fijo: **20 Hz** (constante `TICK_RATE`).
-- Raíz cuadrada: `isqrt` propio sobre `u64` (Newton entero, determinista). Prohibido `f32::sqrt`.
+- Raíz cuadrada: `u64::isqrt` de std (floor exacto, spec'd, determinista en toda plataforma). Prohibido `f32::sqrt`.
 - Overflow: los caminos de gameplay usan ops explícitas (`wrapping_*`/`saturating_*`/widening a `FxWide`); un overflow implícito es bug y se caza con proptest. CI compara builds release contra release.
 - Enforcement: `#![deny(clippy::float_arithmetic)]` en `sim-core` + `disallowed-types` (clippy.toml) para `HashMap`/`HashSet`.
 

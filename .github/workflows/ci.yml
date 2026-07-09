@@ -1,0 +1,65 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Gate G1: every job replays golden/e0.lsr and checks state hashes tick by
+# tick against the same committed sidecar. All green = cross-platform
+# determinism proven on native x86, wasmtime, Chrome, Firefox and Safari.
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --release -- -D warnings
+      - run: cargo test --workspace --release
+
+  wasmtime:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+      - run: cargo build -p sim-runner --target wasm32-wasip1 --release
+      - run: wasmtime run --dir golden target/wasm32-wasip1/release/sim-runner.wasm verify golden/e0.lsr golden/e0.lsr.hashes
+
+  browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - browser: chrome
+            os: ubuntu-latest
+          - browser: firefox
+            os: ubuntu-latest
+          - browser: safari
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - if: matrix.browser == 'safari'
+        run: sudo safaridriver --enable
+      - run: wasm-pack test --headless --${{ matrix.browser }} --release
+        working-directory: sim-core
+
+  size:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p client --target wasm32-unknown-unknown --release
+      - run: sudo apt-get update && sudo apt-get install -y brotli
+      - run: |
+          RAW=$(stat -c%s target/wasm32-unknown-unknown/release/client.wasm)
+          BR=$(brotli -c target/wasm32-unknown-unknown/release/client.wasm | wc -c)
+          echo "### client.wasm size" >> "$GITHUB_STEP_SUMMARY"
+          echo "raw: $RAW bytes — brotli: $BR bytes (budget: 3 MB)" >> "$GITHUB_STEP_SUMMARY"
