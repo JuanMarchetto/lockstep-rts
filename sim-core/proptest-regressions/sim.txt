@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d3056d89876a09be78ec1053c15bd7164191cd705da734c640fe9d28248273c8 # shrinks to cmds = [PlayerCommand { player: 0, kind: MoveTo { units: [], target: Vec2Fx { x: 0, y: 0 } } }]
+cc 9a5cc80df22a9fd7844effda223c18ea2fea64cbd0f716731a6281f992a1b453 # shrinks to seed = 0, cmds = []
