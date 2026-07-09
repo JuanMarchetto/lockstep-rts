@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-fixed = "1"
+fxmath = { path = "../fxmath" }
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

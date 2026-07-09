@@ -1,0 +1,11 @@
+[package]
+name = "fxmath"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fixed = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest = "1"

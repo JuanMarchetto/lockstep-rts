@@ -1,0 +1,11 @@
+[package]
+name = "pathing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fxmath = { path = "../fxmath" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest = "1"

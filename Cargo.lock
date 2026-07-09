@@ -239,6 +239,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fxmath"
+version = "0.1.0"
+dependencies = [
+ "fixed",
+ "proptest",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -449,6 +457,14 @@ name = "oorandom"
 version = "11.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
+
+[[package]]
+name = "pathing"
+version = "0.1.0"
+dependencies = [
+ "fxmath",
+ "proptest",
+]
 
 [[package]]
 name = "pin-project-lite"
@@ -676,7 +692,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 name = "sim-core"
 version = "0.1.0"
 dependencies = [
- "fixed",
+ "fxmath",
  "proptest",
  "twox-hash",
  "wasm-bindgen-test",
