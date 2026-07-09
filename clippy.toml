@@ -1,0 +1,4 @@
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "nondeterministic iteration order — use BTreeMap, IndexMap or sorted vecs (ARCHITECTURE.md determinism rule 3)" },
+    { path = "std::collections::HashSet", reason = "nondeterministic iteration order — use BTreeSet or sorted vecs (ARCHITECTURE.md determinism rule 3)" },
+]
