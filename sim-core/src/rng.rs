@@ -26,6 +26,7 @@ impl Pcg32 {
     }
 
     /// Modulo bias accepted for E0: affects distribution, never determinism.
+    /// Panics on `bound == 0` (deterministically, in every build profile).
     pub fn next_bounded(&mut self, bound: u32) -> u32 {
         self.next_u32() % bound
     }
@@ -70,6 +71,12 @@ mod tests {
         for _ in 0..1000 {
             assert!(rng.next_bounded(37) < 37);
         }
+    }
+
+    #[test]
+    #[should_panic]
+    fn next_bounded_zero_bound_panics() {
+        Pcg32::new(1, 1).next_bounded(0);
     }
 
     #[test]

@@ -19,15 +19,15 @@ lockstep-rts/
 
 ## Tipos numéricos (concreta ADR-1)
 
-| Alias | Tipo `fixed` | Uso |
+| Alias | Tipo | Uso |
 |---|---|---|
-| `Fx` | `I16F16` (32 bits, 16 fraccionales) | posiciones, velocidades, distancias cortas |
-| `FxWide` | `I48F16` (64 bits, 16 fraccionales) | productos intermedios, magnitudes al cuadrado |
+| `Fx` | `fixed::types::I16F16` (32 bits, 16 fraccionales) | posiciones, velocidades, distancias cortas |
+| — | `i64`/`u64` sobre raw bits | productos intermedios y magnitudes al cuadrado (sin alias dedicado) |
 
 - Unidad de mundo: **1.0 = 1 tile**. Mapa E0: 64×64 tiles, llano, sin obstáculos.
 - Velocidad en tiles/tick. Tick fijo: **20 Hz** (constante `TICK_RATE`).
 - Raíz cuadrada: `u64::isqrt` de std (floor exacto, spec'd, determinista en toda plataforma). Prohibido `f32::sqrt`.
-- Overflow: los caminos de gameplay usan ops explícitas (`wrapping_*`/`saturating_*`/widening a `FxWide`); un overflow implícito es bug y se caza con proptest. CI compara builds release contra release.
+- Overflow: los caminos de gameplay usan ops explícitas (`wrapping_*`/`saturating_*`/widening a `i64`); un overflow implícito es bug y se caza con proptest. `mag()` es exacta en el dominio del mapa y satura en `Fx::MAX` fuera de él (nunca wrapea a negativo). CI compara builds release contra release.
 - Enforcement: `#![deny(clippy::float_arithmetic)]` en `sim-core` + `disallowed-types` (clippy.toml) para `HashMap`/`HashSet`.
 
 ## RNG
@@ -65,12 +65,12 @@ sim.positions();                  // &[Vec2Fx] para el render (el cliente interp
 
 ## Sistema de movimiento (todo el gameplay de E0)
 
-Por unidad con `target = Some(t)`: `d = t - pos`; si `|d| <= speed`, `pos = t` y `target = None`; si no, `pos += d * speed / |d|` (magnitud vía `isqrt` sobre `FxWide`). Sin colisiones ni pathfinding. Clamp a bordes del mapa.
+Por unidad con `target = Some(t)`: `d = t - pos`; si `|d| <= speed`, `pos = t` y `target = None`; si no, `pos += d * speed / |d|` (magnitud vía `isqrt` sobre raw bits en `u64`). Sin colisiones ni pathfinding. El target se clampea a los bordes del mapa al aplicar el comando; con spawn y targets dentro del mapa, el movimiento nunca sale de él (property test).
 
 ## `state_hash`
 
 - Backend: **xxHash64 seed 0** (`twox-hash`), envuelto en `StateHasher` propio que escribe todo como bytes little-endian explícitos (nunca hash de structs por layout; nunca `to_ne_bytes`).
-- Recorrido canónico: `sim_version, tick_count, rng_state, n_units`, luego por unidad en orden de índice: `pos.x.raw, pos.y.raw, target(flag+raw), speed.raw`.
+- Recorrido canónico: `sim_version, tick_count, rng_state, n_units, map_w, map_h`, luego por unidad en orden de índice: `pos.x.raw, pos.y.raw, target(flag+raw), speed.raw`. Los dims del mapa entran porque determinan el clamp de targets: el hash pinnea todo estado que afecta comportamiento.
 - Todo campo nuevo de estado en E1+ DEBE entrar al recorrido (regla permanente; el test de "campo olvidado" es la property `hash cambia si el estado cambia`).
 
 ## Formato de replay v0
@@ -87,14 +87,14 @@ payload MoveTo (cmd=0): n:u16 | unit_ids:[u32;n] | tx:i32 | ty:i32   — raw bit
 
 - Sidecar de hashes: `<replay>.hashes` = `n_ticks × u64` (hash post-tick). Es el oráculo golden del CI; el replay queda en KBs.
 - `sim_version` se bumpea ante cualquier cambio de comportamiento de la sim; los golden se regeneran en el mismo commit.
-- Decode valida magic/versión/límites y rechaza truncados (errores tipados, sin panics).
+- Decode valida magic/versión/límites (mapa 1..=1024, `n_ticks <= MAX_TICKS = 1_000_000`) y rechaza truncados, desordenados y bytes sobrantes (errores tipados, sin panics — hay property test de "decode de bytes arbitrarios nunca paniquea").
 
 ## `sim-runner`
 
 ```
 sim-runner run golden/e0.lsr --hashes-out out.hashes   # corre y emite hashes
 sim-runner verify golden/e0.lsr golden/e0.lsr.hashes   # exit 0/1, diff tick a tick
-sim-runner record --seed N --ticks 1000 --out e0.lsr   # genera el golden (scripted: waypoints RNG)
+sim-runner record --seed N --ticks 1000 --units 50 --out e0.lsr   # genera el golden (scripted: waypoints RNG)
 ```
 
 Compila a native y a `wasm32-wasip1` (wasmtime lo corre con acceso al dir de golden files).
@@ -109,10 +109,11 @@ Compila a native y a `wasm32-wasip1` (wasmtime lo corre con acceso al dir de gol
 
 | Tipo | Qué |
 |---|---|
-| Known-answer | PCG32 contra vectores oficiales; `isqrt` en bordes (0, 1, máximos) |
-| Property (proptest) | `isqrt(n)² ≤ n < (isqrt(n)+1)²` · movimiento nunca sale del mapa ni overshootea · roundtrip encode/decode de replay = identidad · dos `Sim` con mismos inputs → misma secuencia de hashes · estado distinto ⇒ hash distinto (campo por campo) |
-| Golden | `golden/e0.lsr` (1.000 ticks, 50 unidades, comandos scripted) + sidecar; test compara tick a tick |
+| Known-answer | PCG32 contra vectores oficiales; `mag` en bordes (0, 1 ulp, triple pitagórica, extremos con saturación) |
+| Property (proptest) | `mag` = floor exacto de la raíz en el dominio del mapa · movimiento nunca sale del mapa (mapas rectangulares arbitrarios) ni overshootea por eje · roundtrip encode/decode = identidad · decode de bytes arbitrarios/mutados nunca paniquea · dos `Sim` con mismos inputs → misma secuencia de hashes · estado distinto ⇒ hash distinto (campo por campo, incl. RNG y dims de mapa) |
+| Golden | `golden/e0.lsr` (1.000 ticks, 50 unidades, ≥20 waypoints distintos distribuidos) + sidecar; test compara tick a tick |
 | wasm | los mismos golden tests bajo `wasm-bindgen-test` (replay y sidecar via `include_bytes!`) |
+| CLI | integración de `sim-runner` (`CARGO_BIN_EXE`): record determinista y byte-idéntico al golden commiteado, pipeline record→run→verify, verify detecta corrupción con exit 1 y "desync at tick N", sidecar de longitud errónea, `--ticks` > MAX_TICKS rechazado |
 
 ## CI (Gate G1 automatizado)
 

@@ -16,6 +16,21 @@ fn golden_replay_hashes_match_tick_by_tick() {
     assert_eq!(replay.header.n_ticks, 1000, "acceptance: 1000 ticks");
     assert_eq!(replay.header.n_units, 50, "acceptance: 50 units");
     assert!(replay.records.len() >= 20, "acceptance: >=20 commands");
+    assert!(
+        replay.records.last().unwrap().0 > 500,
+        "acceptance: commands distributed across the match"
+    );
+    let mut targets: Vec<(i32, i32)> = replay
+        .records
+        .iter()
+        .map(|(_, c)| {
+            let sim_core::command::CommandKind::MoveTo { target, .. } = &c.kind;
+            (target.x.to_bits(), target.y.to_bits())
+        })
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    assert!(targets.len() >= 20, "acceptance: >=20 distinct waypoints");
     assert_eq!(
         HASH_BYTES.len(),
         replay.header.n_ticks as usize * 8,

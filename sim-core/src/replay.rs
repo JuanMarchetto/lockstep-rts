@@ -4,6 +4,9 @@ use crate::sim::{MAX_MAP_SIDE, SIM_VERSION, Sim, SimConfig};
 
 pub const MAGIC: [u8; 4] = *b"LSRP";
 pub const FORMAT_VERSION: u16 = 0;
+/// ~14 hours at 20 Hz. Caps the allocation and replay time an untrusted
+/// file can demand.
+pub const MAX_TICKS: u32 = 1_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ReplayHeader {
@@ -47,14 +50,16 @@ impl Replay {
         out.push(self.header.n_players);
         out.push(self.header.tick_rate);
         out.extend_from_slice(&self.header.n_ticks.to_le_bytes());
-        out.extend_from_slice(&(self.records.len() as u32).to_le_bytes());
+        let n_records = u32::try_from(self.records.len()).expect("records exceed u32");
+        out.extend_from_slice(&n_records.to_le_bytes());
         for (tick, cmd) in &self.records {
             out.extend_from_slice(&tick.to_le_bytes());
             out.push(cmd.player);
             match &cmd.kind {
                 CommandKind::MoveTo { units, target } => {
                     out.push(0);
-                    out.extend_from_slice(&(units.len() as u16).to_le_bytes());
+                    let n = u16::try_from(units.len()).expect("MoveTo units exceed u16");
+                    out.extend_from_slice(&n.to_le_bytes());
                     for id in units {
                         out.extend_from_slice(&id.0.to_le_bytes());
                     }
@@ -93,6 +98,7 @@ impl Replay {
             || header.map_w > MAX_MAP_SIDE
             || header.map_h < 1
             || header.map_h > MAX_MAP_SIDE
+            || header.n_ticks > MAX_TICKS
         {
             return Err(ReplayError::Limits);
         }
@@ -282,6 +288,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_excessive_n_ticks() {
+        let mut r = sample();
+        r.header.n_ticks = MAX_TICKS + 1;
+        assert_eq!(Replay::decode(&r.encode()), Err(ReplayError::Limits));
+    }
+
+    #[test]
+    #[should_panic(expected = "MoveTo units exceed u16")]
+    fn encode_panics_on_oversized_unit_list() {
+        let mut r = sample();
+        let CommandKind::MoveTo { units, .. } = &mut r.records[0].1.kind;
+        *units = (0..=u32::from(u16::MAX)).map(EntityId).collect();
+        r.encode();
+    }
+
+    #[test]
     fn rejects_invalid_map_limits() {
         for (w, h) in [(0, 64), (64, 0), (MAX_MAP_SIDE + 1, 64)] {
             let mut r = sample();
@@ -382,6 +404,25 @@ mod prop_tests {
         #[test]
         fn roundtrip_is_identity(r in arb_replay()) {
             prop_assert_eq!(Replay::decode(&r.encode()), Ok(r));
+        }
+
+        #[test]
+        fn decode_arbitrary_bytes_never_panics(
+            bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..2048),
+        ) {
+            let _ = Replay::decode(&bytes);
+        }
+
+        #[test]
+        fn decode_mutated_encodings_never_panic(
+            r in arb_replay(),
+            idx in proptest::num::usize::ANY,
+            val in proptest::num::u8::ANY,
+        ) {
+            let mut bytes = r.encode();
+            let i = idx % bytes.len();
+            bytes[i] = val;
+            let _ = Replay::decode(&bytes);
         }
     }
 }

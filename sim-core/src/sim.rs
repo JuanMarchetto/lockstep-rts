@@ -4,7 +4,7 @@ use crate::hash::StateHasher;
 use crate::rng::Pcg32;
 
 pub const TICK_RATE: u32 = 20;
-pub const SIM_VERSION: u16 = 0;
+pub const SIM_VERSION: u16 = 1;
 pub const MAX_MAP_SIDE: u16 = 1024;
 
 const UNIT_SPEED_RAW: i32 = 3277;
@@ -83,6 +83,8 @@ impl Sim {
         h.write_u64(state);
         h.write_u64(inc);
         h.write_u16(self.cfg.n_units);
+        h.write_u16(self.cfg.map_w);
+        h.write_u16(self.cfg.map_h);
         for i in 0..self.units.pos.len() {
             h.write_i32(self.units.pos[i].x.to_bits());
             h.write_i32(self.units.pos[i].y.to_bits());
@@ -163,6 +165,10 @@ impl Sim {
     pub(crate) fn test_set_speed(&mut self, i: usize, v: Fx) {
         self.units.speed[i] = v;
     }
+
+    pub(crate) fn test_advance_rng(&mut self) {
+        self.rng.next_u32();
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +236,107 @@ mod tests {
     }
 
     #[test]
+    fn hash_is_sensitive_to_map_dims() {
+        let zero_units = |w: u16, h: u16| {
+            Sim::new(SimConfig {
+                seed: 1,
+                map_w: w,
+                map_h: h,
+                n_units: 0,
+            })
+            .state_hash()
+        };
+        let (a, b, c) = (zero_units(64, 64), zero_units(64, 65), zero_units(65, 64));
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+    }
+
+    #[test]
+    fn hash_is_sensitive_to_target_value_not_just_presence() {
+        let mut a = Sim::new(cfg());
+        a.test_set_target(0, Some(Vec2Fx::new(fxi(1), fxi(1))));
+        let mut b = Sim::new(cfg());
+        b.test_set_target(0, Some(Vec2Fx::new(fxi(2), fxi(1))));
+        assert_ne!(a.state_hash(), b.state_hash());
+    }
+
+    #[test]
+    fn hash_is_sensitive_to_rng_state() {
+        let mut sim = Sim::new(cfg());
+        let before = sim.state_hash();
+        sim.test_advance_rng();
+        assert_ne!(sim.state_hash(), before);
+    }
+
+    #[test]
+    fn zero_units_and_min_map_are_valid() {
+        let mut sim = Sim::new(SimConfig {
+            seed: 5,
+            map_w: 1,
+            map_h: 1,
+            n_units: 0,
+        });
+        sim.tick(&[]);
+        assert_eq!(sim.positions().len(), 0);
+    }
+
+    #[test]
+    fn zero_speed_unit_with_target_never_moves_nor_panics() {
+        let mut sim = Sim::new(cfg());
+        sim.test_set_speed(0, Fx::ZERO);
+        let start = sim.positions()[0];
+        sim.tick(&[PlayerCommand {
+            player: 0,
+            kind: CommandKind::MoveTo {
+                units: vec![EntityId(0)],
+                target: Vec2Fx::new(fxi(60), fxi(60)),
+            },
+        }]);
+        for _ in 0..10 {
+            sim.tick(&[]);
+        }
+        assert_eq!(sim.positions()[0], start);
+    }
+
+    #[test]
+    fn target_equal_to_position_clears_immediately() {
+        let mut with_cmd = Sim::new(cfg());
+        let here = with_cmd.positions()[0];
+        with_cmd.tick(&[PlayerCommand {
+            player: 0,
+            kind: CommandKind::MoveTo {
+                units: vec![EntityId(0)],
+                target: here,
+            },
+        }]);
+        let mut without_cmd = Sim::new(cfg());
+        without_cmd.tick(&[]);
+        assert_eq!(with_cmd.state_hash(), without_cmd.state_hash());
+    }
+
+    #[test]
+    fn unit_parked_at_exact_map_corner_stays_put() {
+        let mut sim = Sim::new(cfg());
+        let corner = Vec2Fx::new(
+            Fx::from_bits(((64u32 << 16) - 1) as i32),
+            Fx::from_bits(((64u32 << 16) - 1) as i32),
+        );
+        sim.test_set_pos(0, corner);
+        sim.tick(&[PlayerCommand {
+            player: 0,
+            kind: CommandKind::MoveTo {
+                units: vec![EntityId(0)],
+                target: Vec2Fx::new(fxi(500), fxi(500)),
+            },
+        }]);
+        for _ in 0..5 {
+            sim.tick(&[]);
+        }
+        assert_eq!(sim.positions()[0], corner);
+    }
+
+    #[test]
     fn unit_reaches_target_exactly_and_clears_it() {
         let mut sim = Sim::new(cfg());
         let start = sim.positions()[0];
@@ -294,22 +401,27 @@ mod prop_tests {
     fn arb_command() -> impl Strategy<Value = PlayerCommand> {
         (
             proptest::collection::vec(0u32..60, 0..8),
-            -100i32..200,
-            -100i32..200,
+            proptest::num::i32::ANY,
+            proptest::num::i32::ANY,
         )
-            .prop_map(|(ids, tx, ty)| PlayerCommand {
+            .prop_map(|(ids, txr, tyr)| PlayerCommand {
                 player: 0,
                 kind: CommandKind::MoveTo {
                     units: ids.into_iter().map(EntityId).collect(),
-                    target: Vec2Fx::new(Fx::from_num(tx), Fx::from_num(ty)),
+                    target: Vec2Fx::new(Fx::from_bits(txr), Fx::from_bits(tyr)),
                 },
             })
     }
 
     proptest! {
         #[test]
-        fn units_never_leave_the_map(cmds in proptest::collection::vec(arb_command(), 1..20)) {
-            let mut sim = Sim::new(SimConfig { seed: 3, map_w: 64, map_h: 64, n_units: 50 });
+        fn units_never_leave_the_map(
+            map_w in 1u16..=64,
+            map_h in 1u16..=64,
+            n_units in 0u16..=50,
+            cmds in proptest::collection::vec(arb_command(), 1..20),
+        ) {
+            let mut sim = Sim::new(SimConfig { seed: 3, map_w, map_h, n_units });
             for (i, cmd) in cmds.iter().enumerate() {
                 sim.tick(core::slice::from_ref(cmd));
                 if i % 3 == 0 {
@@ -319,19 +431,22 @@ mod prop_tests {
             for _ in 0..100 {
                 sim.tick(&[]);
             }
-            let bound = Fx::from_num(64);
+            let bx = Fx::from_num(i32::from(map_w));
+            let by = Fx::from_num(i32::from(map_h));
             for p in sim.positions() {
-                prop_assert!(p.x >= Fx::ZERO && p.x < bound);
-                prop_assert!(p.y >= Fx::ZERO && p.y < bound);
+                prop_assert!(p.x >= Fx::ZERO && p.x < bx);
+                prop_assert!(p.y >= Fx::ZERO && p.y < by);
             }
         }
 
         #[test]
         fn identical_inputs_produce_identical_hash_streams(
             seed in 0u64..u64::MAX,
+            map_w in 1u16..=64,
+            map_h in 1u16..=64,
             cmds in proptest::collection::vec(arb_command(), 0..10),
         ) {
-            let cfg = SimConfig { seed, map_w: 64, map_h: 64, n_units: 30 };
+            let cfg = SimConfig { seed, map_w, map_h, n_units: 30 };
             let mut a = Sim::new(cfg);
             let mut b = Sim::new(cfg);
             for tick in 0..200u32 {
@@ -343,6 +458,38 @@ mod prop_tests {
                 a.tick(batch);
                 b.tick(batch);
                 prop_assert_eq!(a.state_hash(), b.state_hash(), "desync at tick {}", tick);
+            }
+        }
+
+        #[test]
+        fn movement_never_overshoots_per_axis(
+            seed in proptest::num::u64::ANY,
+            txr in proptest::num::i32::ANY,
+            tyr in proptest::num::i32::ANY,
+        ) {
+            let mut sim = Sim::new(SimConfig { seed, map_w: 64, map_h: 64, n_units: 1 });
+            sim.tick(&[PlayerCommand {
+                player: 0,
+                kind: CommandKind::MoveTo {
+                    units: vec![EntityId(0)],
+                    target: Vec2Fx::new(Fx::from_bits(txr), Fx::from_bits(tyr)),
+                },
+            }]);
+            let max_raw = ((64u32 << 16) - 1) as i32;
+            let t = (
+                i64::from(txr.clamp(0, max_raw)),
+                i64::from(tyr.clamp(0, max_raw)),
+            );
+            let mut prev = sim.positions()[0];
+            for _ in 0..200 {
+                sim.tick(&[]);
+                let cur = sim.positions()[0];
+                let gap = |axis: i64, p: Vec2Fx, get: fn(Vec2Fx) -> Fx| {
+                    (axis - i64::from(get(p).to_bits())).abs()
+                };
+                prop_assert!(gap(t.0, cur, |p| p.x) <= gap(t.0, prev, |p| p.x));
+                prop_assert!(gap(t.1, cur, |p| p.y) <= gap(t.1, prev, |p| p.y));
+                prev = cur;
             }
         }
     }

@@ -12,12 +12,14 @@ impl Vec2Fx {
     }
 
     // Raw bits carry 16 fractional bits, so the squared sum carries 32 and
-    // its integer sqrt is back to 16: the result is a valid Fx raw value.
+    // its integer sqrt is back to 16. Exact within the map domain
+    // (MAX_MAP_SIDE tiles); saturates at Fx::MAX beyond it instead of
+    // wrapping negative.
     pub fn mag(self) -> Fx {
         let dx = i64::from(self.x.to_bits());
         let dy = i64::from(self.y.to_bits());
         let sq = (dx * dx) as u64 + (dy * dy) as u64;
-        Fx::from_bits(sq.isqrt() as i32)
+        Fx::from_bits(sq.isqrt().min(i32::MAX as u64) as i32)
     }
 }
 
@@ -57,6 +59,20 @@ mod tests {
     fn mag_fractional() {
         let half = Fx::from_bits(1 << 15);
         assert_eq!(Vec2Fx::new(half, Fx::ZERO).mag(), half);
+    }
+
+    #[test]
+    fn mag_one_ulp() {
+        let ulp = Fx::from_bits(1);
+        assert_eq!(Vec2Fx::new(ulp, Fx::ZERO).mag(), ulp);
+    }
+
+    #[test]
+    fn mag_saturates_instead_of_wrapping_at_extreme_inputs() {
+        let extreme = Vec2Fx::new(Fx::from_bits(i32::MIN), Fx::ZERO).mag();
+        assert_eq!(extreme, Fx::from_bits(i32::MAX));
+        let corner = Vec2Fx::new(Fx::from_bits(i32::MIN), Fx::from_bits(i32::MIN)).mag();
+        assert_eq!(corner, Fx::from_bits(i32::MAX));
     }
 
     #[test]

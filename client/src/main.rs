@@ -67,7 +67,7 @@ async fn main() {
             draw_circle(x, y, 3.0, GOLD);
         }
         draw_text(
-            &format!("tick {}  hash {:#018x}", sim.tick_count(), sim.state_hash()),
+            format!("tick {}  hash {:#018x}", sim.tick_count(), sim.state_hash()),
             8.0,
             20.0,
             20.0,

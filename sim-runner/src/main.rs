@@ -53,6 +53,12 @@ fn parse<T: std::str::FromStr>(s: &str, what: &str) -> Result<T, String> {
 fn cmd_record(args: &[String]) -> Result<String, String> {
     let seed: u64 = parse(flag(args, "--seed")?, "--seed")?;
     let n_ticks: u32 = parse(flag(args, "--ticks")?, "--ticks")?;
+    if n_ticks > sim_core::replay::MAX_TICKS {
+        return Err(format!(
+            "--ticks {n_ticks} exceeds MAX_TICKS {}",
+            sim_core::replay::MAX_TICKS
+        ));
+    }
     let n_units: u16 = parse(flag(args, "--units")?, "--units")?;
     let out = flag(args, "--out")?;
     let replay = scripted_replay(seed, n_ticks, n_units);
@@ -123,7 +129,7 @@ fn cmd_verify(args: &[String]) -> Result<String, String> {
     };
     let replay = load_replay(replay_path)?;
     let expected = fs::read(hashes_path).map_err(|e| format!("read {hashes_path}: {e}"))?;
-    if expected.len() != replay.header.n_ticks as usize * 8 {
+    if expected.len() as u64 != u64::from(replay.header.n_ticks) * 8 {
         return Err(format!(
             "sidecar length {} != {} ticks * 8",
             expected.len(),
