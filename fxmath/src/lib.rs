@@ -23,6 +23,21 @@ impl Vec2Fx {
     }
 }
 
+impl Vec2Fx {
+    pub const ZERO: Vec2Fx = Vec2Fx {
+        x: Fx::from_bits(0),
+        y: Fx::from_bits(0),
+    };
+}
+
+impl core::ops::Add for Vec2Fx {
+    type Output = Vec2Fx;
+
+    fn add(self, rhs: Vec2Fx) -> Vec2Fx {
+        Vec2Fx::new(self.x + rhs.x, self.y + rhs.y)
+    }
+}
+
 impl core::ops::Sub for Vec2Fx {
     type Output = Vec2Fx;
 
@@ -78,6 +93,12 @@ mod tests {
     #[test]
     fn sub_componentwise() {
         assert_eq!(v(5, 7) - v(2, 3), v(3, 4));
+    }
+
+    #[test]
+    fn add_componentwise_and_zero_identity() {
+        assert_eq!(v(1, 2) + v(3, 4), v(4, 6));
+        assert_eq!(v(5, -7) + Vec2Fx::ZERO, v(5, -7));
     }
 }
 

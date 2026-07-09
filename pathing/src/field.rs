@@ -77,7 +77,11 @@ pub fn integrate(nav: &NavGrid, goal: (u16, u16)) -> IntegrationField {
     let h = nav.height();
     let n = usize::from(w) * usize::from(h);
     let mut cost = vec![UNREACHABLE; n];
-    let mut field = IntegrationField { w, h, cost: Vec::new() };
+    let mut field = IntegrationField {
+        w,
+        h,
+        cost: Vec::new(),
+    };
     if nav.is_blocked(i32::from(goal.0), i32::from(goal.1)) {
         field.cost = cost;
         return field;
@@ -110,7 +114,11 @@ pub fn integrate(nav: &NavGrid, goal: (u16, u16)) -> IntegrationField {
                 if diagonal && (nav.is_blocked(nx, y) || nav.is_blocked(x, ny)) {
                     continue;
                 }
-                let edge = if diagonal { COST_DIAGONAL } else { COST_STRAIGHT };
+                let edge = if diagonal {
+                    COST_DIAGONAL
+                } else {
+                    COST_STRAIGHT
+                };
                 let nc = current + u32::from(edge);
                 let ni = ny as usize * usize::from(w) + nx as usize;
                 if nc < u32::from(cost[ni]) {
@@ -128,7 +136,6 @@ pub fn integrate(nav: &NavGrid, goal: (u16, u16)) -> IntegrationField {
 
 pub struct FlowField {
     w: u16,
-    h: u16,
     dir: Vec<u8>,
 }
 
@@ -165,7 +172,9 @@ pub fn flow_from(field: &IntegrationField, nav: &NavGrid) -> FlowField {
                 if nav.is_blocked(nx, ny) {
                     continue;
                 }
-                if k % 2 == 1 && (nav.is_blocked(nx, i32::from(y)) || nav.is_blocked(i32::from(x), ny)) {
+                if k % 2 == 1
+                    && (nav.is_blocked(nx, i32::from(y)) || nav.is_blocked(i32::from(x), ny))
+                {
                     continue;
                 }
                 let nc = field.cost_at(nx as u16, ny as u16);
@@ -177,7 +186,7 @@ pub fn flow_from(field: &IntegrationField, nav: &NavGrid) -> FlowField {
             dir[usize::from(y) * usize::from(w) + usize::from(x)] = best_dir;
         }
     }
-    FlowField { w, h, dir }
+    FlowField { w, dir }
 }
 
 #[cfg(test)]
