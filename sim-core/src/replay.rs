@@ -334,7 +334,7 @@ mod prop_tests {
 
     fn arb_replay() -> impl Strategy<Value = Replay> {
         let cmd = (
-            proptest::collection::vec((proptest::num::u32::ANY, ), 0..6),
+            proptest::collection::vec((proptest::num::u32::ANY,), 0..6),
             proptest::num::i32::ANY,
             proptest::num::i32::ANY,
             proptest::num::u8::ANY,
@@ -346,7 +346,11 @@ mod prop_tests {
                     target: Vec2Fx::new(Fx::from_bits(tx), Fx::from_bits(ty)),
                 },
             });
-        (1u32..300, proptest::collection::vec(cmd, 0..12), proptest::num::u64::ANY)
+        (
+            1u32..300,
+            proptest::collection::vec(cmd, 0..12),
+            proptest::num::u64::ANY,
+        )
             .prop_flat_map(|(n_ticks, cmds, seed)| {
                 let n = cmds.len();
                 (
