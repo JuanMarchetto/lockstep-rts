@@ -1,0 +1,51 @@
+{
+    Villager: (
+        cost_food: 50, cost_wood: 0, train_time: 500,
+        hp: 25, attack: 3, attack_kind: Melee, attack_range_raw: 13107, attack_cooldown: 40,
+        armor_melee: 0, armor_pierce: 0, armor_class: Civilian, bonuses: [(Building, 3)],
+        speed_raw: 3604, los: 4, pop: 1, age: 1, trained_at: TownCenter,
+        age2_hp_bonus: 0, age2_attack_bonus: 0,
+    ),
+    Scout: (
+        cost_food: 80, cost_wood: 0, train_time: 600,
+        hp: 45, attack: 2, attack_kind: Melee, attack_range_raw: 13107, attack_cooldown: 40,
+        armor_melee: 0, armor_pierce: 1, armor_class: Cavalry, bonuses: [],
+        speed_raw: 5898, los: 9, pop: 1, age: 1, trained_at: TownCenter,
+        age2_hp_bonus: 10, age2_attack_bonus: 1,
+    ),
+    Militia: (
+        cost_food: 60, cost_wood: 0, train_time: 420,
+        hp: 40, attack: 4, attack_kind: Melee, attack_range_raw: 13107, attack_cooldown: 30,
+        armor_melee: 1, armor_pierce: 1, armor_class: Infantry, bonuses: [],
+        speed_raw: 3604, los: 5, pop: 1, age: 1, trained_at: Barracks,
+        age2_hp_bonus: 20, age2_attack_bonus: 2,
+    ),
+    Archer: (
+        cost_food: 20, cost_wood: 40, train_time: 500,
+        hp: 30, attack: 4, attack_kind: Pierce, attack_range_raw: 262144, attack_cooldown: 40,
+        armor_melee: 0, armor_pierce: 0, armor_class: Archer, bonuses: [(Infantry, 3)],
+        speed_raw: 3604, los: 7, pop: 1, age: 2, trained_at: ArcheryRange,
+        age2_hp_bonus: 0, age2_attack_bonus: 0,
+    ),
+    Spearman: (
+        cost_food: 35, cost_wood: 25, train_time: 420,
+        hp: 45, attack: 3, attack_kind: Melee, attack_range_raw: 13107, attack_cooldown: 30,
+        armor_melee: 0, armor_pierce: 0, armor_class: Infantry, bonuses: [(Cavalry, 12)],
+        speed_raw: 3604, los: 5, pop: 1, age: 1, trained_at: Barracks,
+        age2_hp_bonus: 15, age2_attack_bonus: 1,
+    ),
+    Cavalry: (
+        cost_food: 90, cost_wood: 0, train_time: 600,
+        hp: 90, attack: 7, attack_kind: Melee, attack_range_raw: 13107, attack_cooldown: 35,
+        armor_melee: 1, armor_pierce: 1, armor_class: Cavalry, bonuses: [(Archer, 6)],
+        speed_raw: 5570, los: 6, pop: 1, age: 2, trained_at: Barracks,
+        age2_hp_bonus: 0, age2_attack_bonus: 0,
+    ),
+    Ram: (
+        cost_food: 0, cost_wood: 120, train_time: 700,
+        hp: 130, attack: 2, attack_kind: Melee, attack_range_raw: 13107, attack_cooldown: 50,
+        armor_melee: 0, armor_pierce: 6, armor_class: Siege, bonuses: [(Building, 40)],
+        speed_raw: 2294, los: 3, pop: 2, age: 2, trained_at: Barracks,
+        age2_hp_bonus: 0, age2_attack_bonus: 0,
+    ),
+}

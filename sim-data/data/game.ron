@@ -1,0 +1,13 @@
+(
+    start_food: 200,
+    start_wood: 150,
+    start_villagers: 3,
+    start_scouts: 1,
+    pop_ceiling: 75,
+    age2_cost_food: 500,
+    age2_research_time: 1200,
+    gather_ticks_per_unit: 8,
+    carry_capacity: 10,
+    builder_rate_pct: [0, 100, 141, 173, 200, 223],
+    repair_wood_per_tick_pct: 2,
+)
