@@ -3,3 +3,6 @@
 /pkg
 *.br
 .gstack/
+
+# internal design docs — never commit
+/docs/internal/
