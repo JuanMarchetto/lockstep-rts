@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>lockstep-rts e0</title>
+    <style>
+        html, body, canvas {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            position: absolute;
+            background: #181a1b;
+            z-index: 0;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="glcanvas" tabindex="1"></canvas>
+    <!-- Vendored from macroquad (MIT OR Apache-2.0): github.com/not-fl3/macroquad/blob/master/js/mq_js_bundle.js -->
+    <script src="mq_js_bundle.js"></script>
+    <script>load("client.wasm");</script>
+</body>
+</html>
