@@ -7,3 +7,4 @@ pub mod hash;
 pub mod replay;
 pub mod rng;
 pub mod sim;
+pub mod terrain;
