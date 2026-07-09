@@ -1,3 +1,4 @@
+use sim_core::command::CommandKind;
 use sim_core::replay::Replay;
 
 #[cfg(target_arch = "wasm32")]
@@ -14,7 +15,6 @@ const HASH_BYTES: &[u8] = include_bytes!("../../golden/e0.lsr.hashes");
 fn golden_replay_hashes_match_tick_by_tick() {
     let replay = Replay::decode(REPLAY_BYTES).expect("golden replay must decode");
     assert_eq!(replay.header.n_ticks, 1000, "acceptance: 1000 ticks");
-    assert_eq!(replay.header.n_units, 50, "acceptance: 50 units");
     assert!(replay.records.len() >= 20, "acceptance: >=20 commands");
     assert!(
         replay.records.last().unwrap().0 > 500,
@@ -23,9 +23,9 @@ fn golden_replay_hashes_match_tick_by_tick() {
     let mut targets: Vec<(i32, i32)> = replay
         .records
         .iter()
-        .map(|(_, c)| {
-            let sim_core::command::CommandKind::MoveTo { target, .. } = &c.kind;
-            (target.x.to_bits(), target.y.to_bits())
+        .filter_map(|(_, c)| match &c.kind {
+            CommandKind::Move { target, .. } => Some((target.x.to_bits(), target.y.to_bits())),
+            CommandKind::Stop { .. } => None,
         })
         .collect();
     targets.sort_unstable();

@@ -1,14 +1,10 @@
 use crate::fx::Vec2Fx;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct EntityId(pub u32);
+use crate::store::SlotId;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum CommandKind {
-    MoveTo {
-        units: Vec<EntityId>,
-        target: Vec2Fx,
-    },
+    Move { units: Vec<SlotId>, target: Vec2Fx },
+    Stop { units: Vec<SlotId> },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

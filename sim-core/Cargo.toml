@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 fxmath = { path = "../fxmath" }
+pathing = { path = "../pathing" }
+sim-data = { path = "../sim-data" }
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

@@ -33,6 +33,12 @@ pub const UNIT_TYPES: [UnitType; N_UNIT_TYPES] = [
     UnitType::Ram,
 ];
 
+impl UnitType {
+    pub fn as_u8(self) -> u8 {
+        UNIT_TYPES.iter().position(|t| *t == self).unwrap() as u8
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize)]
 pub enum BuildingType {
     TownCenter,
@@ -51,6 +57,12 @@ pub const BUILDING_TYPES: [BuildingType; N_BUILDING_TYPES] = [
     BuildingType::Tower,
     BuildingType::Mill,
 ];
+
+impl BuildingType {
+    pub fn as_u8(self) -> u8 {
+        BUILDING_TYPES.iter().position(|t| *t == self).unwrap() as u8
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize)]
 pub enum ArmorClass {
@@ -180,6 +192,16 @@ impl GameData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn type_indices_are_stable_and_unique() {
+        for (i, t) in UNIT_TYPES.iter().enumerate() {
+            assert_eq!(usize::from(t.as_u8()), i);
+        }
+        for (i, t) in BUILDING_TYPES.iter().enumerate() {
+            assert_eq!(usize::from(t.as_u8()), i);
+        }
+    }
 
     #[test]
     fn loads_full_rosters() {

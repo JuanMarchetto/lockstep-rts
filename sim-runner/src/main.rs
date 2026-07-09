@@ -1,18 +1,17 @@
 use std::fs;
 use std::process::ExitCode;
 
-use sim_core::command::{CommandKind, EntityId, PlayerCommand};
-use sim_core::fx::{Fx, Vec2Fx};
-use sim_core::replay::{Replay, ReplayHeader};
+use sim_core::command::{CommandKind, PlayerCommand};
+use sim_core::replay::{MAX_TICKS, Replay, ReplayHeader};
 use sim_core::rng::Pcg32;
-use sim_core::sim::{SIM_VERSION, TICK_RATE};
+use sim_core::sim::{SIM_VERSION, Sim, SimConfig, data_hash, tile_center};
+use sim_core::terrain::MAP_SIDE;
 
 const USAGE: &str = "usage:
-  sim-runner record --seed <u64> --ticks <n> --units <n> --out <file>
+  sim-runner record --seed <u64> --ticks <n> --out <file>
   sim-runner run <replay> --hashes-out <file>
   sim-runner verify <replay> <hashes>";
 
-const MAP_SIDE: u16 = 64;
 const COMMAND_PERIOD: u32 = 43;
 
 fn main() -> ExitCode {
@@ -53,15 +52,11 @@ fn parse<T: std::str::FromStr>(s: &str, what: &str) -> Result<T, String> {
 fn cmd_record(args: &[String]) -> Result<String, String> {
     let seed: u64 = parse(flag(args, "--seed")?, "--seed")?;
     let n_ticks: u32 = parse(flag(args, "--ticks")?, "--ticks")?;
-    if n_ticks > sim_core::replay::MAX_TICKS {
-        return Err(format!(
-            "--ticks {n_ticks} exceeds MAX_TICKS {}",
-            sim_core::replay::MAX_TICKS
-        ));
+    if n_ticks > MAX_TICKS {
+        return Err(format!("--ticks {n_ticks} exceeds MAX_TICKS {MAX_TICKS}"));
     }
-    let n_units: u16 = parse(flag(args, "--units")?, "--units")?;
     let out = flag(args, "--out")?;
-    let replay = scripted_replay(seed, n_ticks, n_units);
+    let replay = scripted_replay(seed, n_ticks);
     fs::write(out, replay.encode()).map_err(|e| format!("write {out}: {e}"))?;
     Ok(format!(
         "recorded {n_ticks} ticks, {} commands -> {out}",
@@ -69,39 +64,36 @@ fn cmd_record(args: &[String]) -> Result<String, String> {
     ))
 }
 
-// Waypoint stream lives on PCG sequence 1; the sim owns sequence 0. Same
-// seed therefore yields one deterministic scripted match end to end.
-fn scripted_replay(seed: u64, n_ticks: u32, n_units: u16) -> Replay {
+// Records by simulating: alternating players order their whole army to a
+// waypoint from PCG sequence 1 (the sim owns sequence 0), so unit ids in the
+// log always match the sim the replay will rebuild.
+fn scripted_replay(seed: u64, n_ticks: u32) -> Replay {
     let mut rng = Pcg32::new(seed, 1);
-    let all_units: Vec<EntityId> = (0..u32::from(n_units)).map(EntityId).collect();
+    let mut sim = Sim::new(SimConfig { seed });
     let mut records = Vec::new();
-    let mut t = 5;
-    while t < n_ticks {
-        let target = Vec2Fx::new(
-            Fx::from_bits(rng.next_bounded(u32::from(MAP_SIDE) << 16) as i32),
-            Fx::from_bits(rng.next_bounded(u32::from(MAP_SIDE) << 16) as i32),
-        );
-        records.push((
-            t,
-            PlayerCommand {
-                player: 0,
-                kind: CommandKind::MoveTo {
-                    units: all_units.clone(),
-                    target,
-                },
-            },
-        ));
-        t += COMMAND_PERIOD;
+    for t in 0..n_ticks {
+        let mut batch = Vec::new();
+        if t % COMMAND_PERIOD == 5 {
+            let player = ((t / COMMAND_PERIOD) % 2) as u8;
+            let units = sim.live_unit_ids(player);
+            let target = tile_center(
+                rng.next_bounded(u32::from(MAP_SIDE)) as u16,
+                rng.next_bounded(u32::from(MAP_SIDE)) as u16,
+            );
+            let cmd = PlayerCommand {
+                player,
+                kind: CommandKind::Move { units, target },
+            };
+            records.push((t, cmd.clone()));
+            batch.push(cmd);
+        }
+        sim.tick(&batch);
     }
     Replay {
         header: ReplayHeader {
             sim_version: SIM_VERSION,
+            data_hash: data_hash(),
             seed,
-            map_w: MAP_SIDE,
-            map_h: MAP_SIDE,
-            n_units,
-            n_players: 1,
-            tick_rate: TICK_RATE as u8,
             n_ticks,
         },
         records,

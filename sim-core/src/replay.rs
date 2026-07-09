@@ -1,9 +1,10 @@
-use crate::command::{CommandKind, EntityId, PlayerCommand};
+use crate::command::{CommandKind, PlayerCommand};
 use crate::fx::{Fx, Vec2Fx};
-use crate::sim::{MAX_MAP_SIDE, SIM_VERSION, Sim, SimConfig};
+use crate::sim::{SIM_VERSION, Sim, SimConfig, data_hash};
+use crate::store::SlotId;
 
 pub const MAGIC: [u8; 4] = *b"LSRP";
-pub const FORMAT_VERSION: u16 = 0;
+pub const FORMAT_VERSION: u16 = 1;
 /// ~14 hours at 20 Hz. Caps the allocation and replay time an untrusted
 /// file can demand.
 pub const MAX_TICKS: u32 = 1_000_000;
@@ -11,12 +12,8 @@ pub const MAX_TICKS: u32 = 1_000_000;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ReplayHeader {
     pub sim_version: u16,
+    pub data_hash: u64,
     pub seed: u64,
-    pub map_w: u16,
-    pub map_h: u16,
-    pub n_units: u16,
-    pub n_players: u8,
-    pub tick_rate: u8,
     pub n_ticks: u32,
 }
 
@@ -31,10 +28,20 @@ pub enum ReplayError {
     BadMagic,
     UnsupportedVersion(u16),
     SimVersionMismatch(u16),
+    DataHashMismatch(u64),
     Truncated,
     RecordOrder,
     Limits,
     TrailingBytes,
+}
+
+fn put_ids(out: &mut Vec<u8>, ids: &[SlotId]) {
+    let n = u16::try_from(ids.len()).expect("command unit list exceeds u16");
+    out.extend_from_slice(&n.to_le_bytes());
+    for id in ids {
+        out.extend_from_slice(&id.index.to_le_bytes());
+        out.extend_from_slice(&id.generation.to_le_bytes());
+    }
 }
 
 impl Replay {
@@ -43,12 +50,8 @@ impl Replay {
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&self.header.sim_version.to_le_bytes());
+        out.extend_from_slice(&self.header.data_hash.to_le_bytes());
         out.extend_from_slice(&self.header.seed.to_le_bytes());
-        out.extend_from_slice(&self.header.map_w.to_le_bytes());
-        out.extend_from_slice(&self.header.map_h.to_le_bytes());
-        out.extend_from_slice(&self.header.n_units.to_le_bytes());
-        out.push(self.header.n_players);
-        out.push(self.header.tick_rate);
         out.extend_from_slice(&self.header.n_ticks.to_le_bytes());
         let n_records = u32::try_from(self.records.len()).expect("records exceed u32");
         out.extend_from_slice(&n_records.to_le_bytes());
@@ -56,15 +59,15 @@ impl Replay {
             out.extend_from_slice(&tick.to_le_bytes());
             out.push(cmd.player);
             match &cmd.kind {
-                CommandKind::MoveTo { units, target } => {
+                CommandKind::Move { units, target } => {
                     out.push(0);
-                    let n = u16::try_from(units.len()).expect("MoveTo units exceed u16");
-                    out.extend_from_slice(&n.to_le_bytes());
-                    for id in units {
-                        out.extend_from_slice(&id.0.to_le_bytes());
-                    }
+                    put_ids(&mut out, units);
                     out.extend_from_slice(&target.x.to_bits().to_le_bytes());
                     out.extend_from_slice(&target.y.to_bits().to_le_bytes());
+                }
+                CommandKind::Stop { units } => {
+                    out.push(1);
+                    put_ids(&mut out, units);
                 }
             }
         }
@@ -84,22 +87,17 @@ impl Replay {
         if sim_version != SIM_VERSION {
             return Err(ReplayError::SimVersionMismatch(sim_version));
         }
+        let file_data_hash = c.u64()?;
+        if file_data_hash != data_hash() {
+            return Err(ReplayError::DataHashMismatch(file_data_hash));
+        }
         let header = ReplayHeader {
             sim_version,
+            data_hash: file_data_hash,
             seed: c.u64()?,
-            map_w: c.u16()?,
-            map_h: c.u16()?,
-            n_units: c.u16()?,
-            n_players: c.u8()?,
-            tick_rate: c.u8()?,
             n_ticks: c.u32()?,
         };
-        if header.map_w < 1
-            || header.map_w > MAX_MAP_SIDE
-            || header.map_h < 1
-            || header.map_h > MAX_MAP_SIDE
-            || header.n_ticks > MAX_TICKS
-        {
+        if header.n_ticks > MAX_TICKS {
             return Err(ReplayError::Limits);
         }
         let n_records = c.u32()?;
@@ -113,17 +111,11 @@ impl Replay {
             prev_tick = tick;
             let player = c.u8()?;
             let kind = match c.u8()? {
-                0 => {
-                    let n = c.u16()?;
-                    let mut units = Vec::with_capacity(usize::from(n));
-                    for _ in 0..n {
-                        units.push(EntityId(c.u32()?));
-                    }
-                    CommandKind::MoveTo {
-                        units,
-                        target: Vec2Fx::new(Fx::from_bits(c.i32()?), Fx::from_bits(c.i32()?)),
-                    }
-                }
+                0 => CommandKind::Move {
+                    units: c.ids()?,
+                    target: Vec2Fx::new(Fx::from_bits(c.i32()?), Fx::from_bits(c.i32()?)),
+                },
+                1 => CommandKind::Stop { units: c.ids()? },
                 _ => return Err(ReplayError::Limits),
             };
             records.push((tick, PlayerCommand { player, kind }));
@@ -140,9 +132,6 @@ impl Replay {
     pub fn run(&self, mut on_tick: impl FnMut(u32, u64)) {
         let mut sim = Sim::new(SimConfig {
             seed: self.header.seed,
-            map_w: self.header.map_w,
-            map_h: self.header.map_h,
-            n_units: self.header.n_units,
         });
         let mut idx = 0;
         let mut batch: Vec<PlayerCommand> = Vec::new();
@@ -190,23 +179,35 @@ impl<'a> Cursor<'a> {
     fn u64(&mut self) -> Result<u64, ReplayError> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
+
+    fn ids(&mut self) -> Result<Vec<SlotId>, ReplayError> {
+        let n = self.u16()?;
+        let mut ids = Vec::with_capacity(usize::from(n));
+        for _ in 0..n {
+            ids.push(SlotId {
+                index: self.u32()?,
+                generation: self.u32()?,
+            });
+        }
+        Ok(ids)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn sid(index: u32, generation: u32) -> SlotId {
+        SlotId { index, generation }
+    }
+
     fn sample() -> Replay {
         let target = Vec2Fx::new(Fx::from_num(10), Fx::from_num(20));
         Replay {
             header: ReplayHeader {
                 sim_version: SIM_VERSION,
+                data_hash: data_hash(),
                 seed: 99,
-                map_w: 64,
-                map_h: 64,
-                n_units: 10,
-                n_players: 1,
-                tick_rate: 20,
                 n_ticks: 50,
             },
             records: vec![
@@ -214,8 +215,8 @@ mod tests {
                     0,
                     PlayerCommand {
                         player: 0,
-                        kind: CommandKind::MoveTo {
-                            units: vec![EntityId(0), EntityId(3)],
+                        kind: CommandKind::Move {
+                            units: vec![sid(0, 0), sid(3, 1)],
                             target,
                         },
                     },
@@ -223,10 +224,10 @@ mod tests {
                 (
                     7,
                     PlayerCommand {
-                        player: 0,
-                        kind: CommandKind::MoveTo {
+                        player: 1,
+                        kind: CommandKind::Move {
                             units: vec![],
-                            target,
+                            target: Vec2Fx::new(Fx::from_bits(-5), Fx::from_bits(i32::MAX)),
                         },
                     },
                 ),
@@ -234,9 +235,8 @@ mod tests {
                     7,
                     PlayerCommand {
                         player: 0,
-                        kind: CommandKind::MoveTo {
-                            units: vec![EntityId(9)],
-                            target: Vec2Fx::new(Fx::from_bits(-5), Fx::from_bits(i32::MAX)),
+                        kind: CommandKind::Stop {
+                            units: vec![sid(2, 0)],
                         },
                     },
                 ),
@@ -261,8 +261,10 @@ mod tests {
     fn rejects_truncation_at_every_boundary() {
         let bytes = sample().encode();
         for len in 0..bytes.len() {
-            let got = Replay::decode(&bytes[..len]);
-            assert!(got.is_err(), "decode succeeded on {len}-byte prefix");
+            assert!(
+                Replay::decode(&bytes[..len]).is_err(),
+                "decode succeeded on {len}-byte prefix"
+            );
         }
     }
 
@@ -295,25 +297,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "MoveTo units exceed u16")]
-    fn encode_panics_on_oversized_unit_list() {
-        let mut r = sample();
-        let CommandKind::MoveTo { units, .. } = &mut r.records[0].1.kind;
-        *units = (0..=u32::from(u16::MAX)).map(EntityId).collect();
-        r.encode();
-    }
-
-    #[test]
-    fn rejects_invalid_map_limits() {
-        for (w, h) in [(0, 64), (64, 0), (MAX_MAP_SIDE + 1, 64)] {
-            let mut r = sample();
-            r.header.map_w = w;
-            r.header.map_h = h;
-            assert_eq!(Replay::decode(&r.encode()), Err(ReplayError::Limits));
-        }
-    }
-
-    #[test]
     fn rejects_sim_version_mismatch() {
         let mut r = sample();
         r.header.sim_version = SIM_VERSION + 1;
@@ -324,13 +307,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_data_hash_mismatch() {
+        let mut r = sample();
+        r.header.data_hash ^= 1;
+        assert_eq!(
+            Replay::decode(&r.encode()),
+            Err(ReplayError::DataHashMismatch(data_hash() ^ 1))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "command unit list exceeds u16")]
+    fn encode_panics_on_oversized_unit_list() {
+        let mut r = sample();
+        if let CommandKind::Move { units, .. } = &mut r.records[0].1.kind {
+            *units = (0..=u32::from(u16::MAX)).map(|i| sid(i, 0)).collect();
+        }
+        r.encode();
+    }
+
+    #[test]
     fn run_matches_manually_driven_sim() {
-        let r = sample();
+        let mut r = sample();
+        r.header.n_ticks = 10;
         let mut manual = Sim::new(SimConfig {
             seed: r.header.seed,
-            map_w: r.header.map_w,
-            map_h: r.header.map_h,
-            n_units: r.header.n_units,
         });
         let mut expected = Vec::new();
         for t in 0..r.header.n_ticks {
@@ -354,18 +355,31 @@ mod prop_tests {
     use super::*;
     use proptest::prelude::*;
 
+    fn arb_ids() -> impl Strategy<Value = Vec<SlotId>> {
+        proptest::collection::vec(
+            (proptest::num::u32::ANY, proptest::num::u32::ANY)
+                .prop_map(|(index, generation)| SlotId { index, generation }),
+            0..6,
+        )
+    }
+
     fn arb_replay() -> impl Strategy<Value = Replay> {
         let cmd = (
-            proptest::collection::vec((proptest::num::u32::ANY,), 0..6),
+            arb_ids(),
             proptest::num::i32::ANY,
             proptest::num::i32::ANY,
             proptest::num::u8::ANY,
+            proptest::bool::ANY,
         )
-            .prop_map(|(ids, tx, ty, player)| PlayerCommand {
+            .prop_map(|(ids, tx, ty, player, is_move)| PlayerCommand {
                 player,
-                kind: CommandKind::MoveTo {
-                    units: ids.into_iter().map(|(i,)| EntityId(i)).collect(),
-                    target: Vec2Fx::new(Fx::from_bits(tx), Fx::from_bits(ty)),
+                kind: if is_move {
+                    CommandKind::Move {
+                        units: ids,
+                        target: Vec2Fx::new(Fx::from_bits(tx), Fx::from_bits(ty)),
+                    }
+                } else {
+                    CommandKind::Stop { units: ids }
                 },
             });
         (
@@ -387,12 +401,8 @@ mod prop_tests {
                 Replay {
                     header: ReplayHeader {
                         sim_version: SIM_VERSION,
+                        data_hash: data_hash(),
                         seed,
-                        map_w: 64,
-                        map_h: 64,
-                        n_units: 30,
-                        n_players: 1,
-                        tick_rate: 20,
                         n_ticks,
                     },
                     records: ticks.into_iter().zip(cmds).collect(),

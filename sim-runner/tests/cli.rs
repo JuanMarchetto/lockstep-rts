@@ -14,9 +14,9 @@ fn golden_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../golden")
 }
 
-fn record(seed: &str, ticks: &str, units: &str, out: &PathBuf) {
+fn record(seed: &str, ticks: &str, out: &PathBuf) {
     let status = bin()
-        .args(["record", "--seed", seed, "--ticks", ticks, "--units", units])
+        .args(["record", "--seed", seed, "--ticks", ticks])
         .arg("--out")
         .arg(out)
         .status()
@@ -28,8 +28,8 @@ fn record(seed: &str, ticks: &str, units: &str, out: &PathBuf) {
 fn record_is_deterministic_and_matches_committed_golden() {
     let a = tmp("det-a.lsr");
     let b = tmp("det-b.lsr");
-    record("20260709", "1000", "50", &a);
-    record("20260709", "1000", "50", &b);
+    record("20260709", "1000", &a);
+    record("20260709", "1000", &b);
     let bytes_a = fs::read(&a).unwrap();
     assert_eq!(
         bytes_a,
@@ -47,7 +47,7 @@ fn record_is_deterministic_and_matches_committed_golden() {
 fn record_run_verify_pipeline_succeeds() {
     let replay = tmp("pipe.lsr");
     let hashes = tmp("pipe.lsr.hashes");
-    record("7", "300", "10", &replay);
+    record("7", "300", &replay);
     let status = bin()
         .arg("run")
         .arg(&replay)
@@ -70,7 +70,7 @@ fn record_run_verify_pipeline_succeeds() {
 fn verify_fails_with_desync_tick_on_corrupted_sidecar() {
     let replay = tmp("corrupt.lsr");
     let hashes = tmp("corrupt.lsr.hashes");
-    record("11", "100", "5", &replay);
+    record("11", "100", &replay);
     let status = bin()
         .arg("run")
         .arg(&replay)
@@ -97,7 +97,7 @@ fn verify_fails_with_desync_tick_on_corrupted_sidecar() {
 fn verify_rejects_wrong_length_sidecar() {
     let replay = tmp("short.lsr");
     let hashes = tmp("short.lsr.hashes");
-    record("13", "50", "5", &replay);
+    record("13", "50", &replay);
     fs::write(&hashes, [0u8; 24]).unwrap();
     let out = bin()
         .arg("verify")
@@ -113,9 +113,7 @@ fn verify_rejects_wrong_length_sidecar() {
 #[test]
 fn record_rejects_ticks_beyond_max() {
     let out = bin()
-        .args([
-            "record", "--seed", "1", "--ticks", "1000001", "--units", "1",
-        ])
+        .args(["record", "--seed", "1", "--ticks", "1000001"])
         .arg("--out")
         .arg(tmp("nope.lsr"))
         .output()
