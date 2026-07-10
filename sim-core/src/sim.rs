@@ -11,7 +11,7 @@ use crate::store::{SlotId, Slots};
 use crate::terrain::{MAP_SIDE, TerrainGrid, Tile, TilePos};
 
 pub const TICK_RATE: u32 = 20;
-pub const SIM_VERSION: u16 = 4;
+pub const SIM_VERSION: u16 = 5;
 pub const N_PLAYERS: usize = 2;
 
 const ARRIVE_RAW: i32 = 1 << 14;
@@ -46,6 +46,9 @@ pub enum Task {
     DropOff {
         resume: (u16, u16),
     },
+    Build {
+        site: SlotId,
+    },
 }
 
 #[derive(Default)]
@@ -75,6 +78,9 @@ pub struct Buildings {
     /// FIFO production queue: (unit, remaining ticks). Head trains first.
     pub queue: Vec<Vec<(UnitType, u32)>>,
     pub rally: Vec<Option<Vec2Fx>>,
+    /// Construction progress in percent-ticks; target = build_time * 100.
+    pub progress: Vec<u32>,
+    pub complete: Vec<bool>,
 }
 
 pub struct Sim {
@@ -244,8 +250,26 @@ impl Sim {
     }
 
     fn spawn_building(&mut self, btype: BuildingType, player: u8, anchor: TilePos) -> SlotId {
+        self.spawn_building_inner(btype, player, anchor, true)
+    }
+
+    fn spawn_site(&mut self, btype: BuildingType, player: u8, anchor: TilePos) -> SlotId {
+        self.spawn_building_inner(btype, player, anchor, false)
+    }
+
+    fn spawn_building_inner(
+        &mut self,
+        btype: BuildingType,
+        player: u8,
+        anchor: TilePos,
+        complete: bool,
+    ) -> SlotId {
         let stats = self.data.building(btype);
-        let hp = stats.hp;
+        let hp = if complete {
+            stats.hp
+        } else {
+            stats.hp / 10 + 1
+        };
         let (fw, fh) = stats.footprint;
         let pop_provided = stats.pop_provided;
         for dy in 0..fh {
@@ -253,7 +277,9 @@ impl Sim {
                 self.nav.set_blocked(anchor.x + dx, anchor.y + dy, true);
             }
         }
-        self.players[usize::from(player)].pop_cap += pop_provided;
+        if complete {
+            self.players[usize::from(player)].pop_cap += pop_provided;
+        }
         let (id, reused) = self.buildings.slots.spawn();
         let i = id.index as usize;
         if reused {
@@ -263,6 +289,8 @@ impl Sim {
             self.buildings.hp[i] = hp;
             self.buildings.queue[i].clear();
             self.buildings.rally[i] = None;
+            self.buildings.progress[i] = 0;
+            self.buildings.complete[i] = complete;
         } else {
             self.buildings.btype.push(btype);
             self.buildings.player.push(player);
@@ -270,6 +298,8 @@ impl Sim {
             self.buildings.hp.push(hp);
             self.buildings.queue.push(Vec::new());
             self.buildings.rally.push(None);
+            self.buildings.progress.push(0);
+            self.buildings.complete.push(complete);
         }
         id
     }
@@ -279,6 +309,7 @@ impl Sim {
             self.apply(cmd);
         }
         self.economy_tick();
+        self.construction_tick();
         self.production_tick();
         self.move_units();
         self.tick_count += 1;
@@ -323,6 +354,26 @@ impl Sim {
                         self.units.move_target[i] = Some(tile_center(tile.0, tile.1));
                     }
                 }
+                Task::Build { site } => {
+                    if !self.buildings.slots.is_live(site)
+                        || self.buildings.complete[site.index as usize]
+                    {
+                        self.units.task[i] = Task::None;
+                        self.units.move_target[i] = None;
+                        continue;
+                    }
+                    let b = site.index as usize;
+                    let stats = self.data.building(self.buildings.btype[b]);
+                    let center = building_center(self.buildings.anchor[b], stats.footprint);
+                    let reach =
+                        (i32::from(stats.footprint.0.max(stats.footprint.1)) << 16) / 2 + 65536;
+                    let d = center - self.units.pos[i];
+                    if d.mag().to_bits() <= reach {
+                        self.units.move_target[i] = None;
+                    } else if self.units.move_target[i].is_none() {
+                        self.units.move_target[i] = Some(center);
+                    }
+                }
                 Task::DropOff { resume } => {
                     let player = self.units.player[i];
                     let kind = self.units.carried_kind[i];
@@ -349,6 +400,106 @@ impl Sim {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    fn apply_build(
+        &mut self,
+        player: u8,
+        units: &[SlotId],
+        btype: BuildingType,
+        anchor: (u16, u16),
+    ) {
+        let stats = self.data.building(btype);
+        let (fw, fh) = stats.footprint;
+        let (cost_wood, age) = (stats.cost_wood, stats.age);
+        if u32::from(anchor.0) + u32::from(fw) > u32::from(MAP_SIDE)
+            || u32::from(anchor.1) + u32::from(fh) > u32::from(MAP_SIDE)
+        {
+            return;
+        }
+        for dy in 0..fh {
+            for dx in 0..fw {
+                let (x, y) = (anchor.0 + dx, anchor.1 + dy);
+                if self.terrain.tile(x, y) != Tile::Grass
+                    || self.nav.is_blocked(i32::from(x), i32::from(y))
+                {
+                    return;
+                }
+            }
+        }
+        let builders: Vec<SlotId> = units
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.owns_unit(player, *id)
+                    && self.units.utype[id.index as usize] == UnitType::Villager
+            })
+            .collect();
+        if builders.is_empty() {
+            return;
+        }
+        let ps = &mut self.players[usize::from(player)];
+        if ps.age < age || ps.wood < cost_wood {
+            return;
+        }
+        ps.wood -= cost_wood;
+        let site = self.spawn_site(
+            btype,
+            player,
+            TilePos {
+                x: anchor.0,
+                y: anchor.1,
+            },
+        );
+        for id in builders {
+            let i = id.index as usize;
+            self.units.task[i] = Task::Build { site };
+            self.units.move_target[i] = None;
+            self.units.work_timer[i] = 0;
+        }
+    }
+
+    fn construction_tick(&mut self) {
+        let rows = self.buildings.slots.rows();
+        let mut crew = vec![0u32; rows];
+        for id in self.units.slots.iter_live() {
+            let i = id.index as usize;
+            let Task::Build { site } = self.units.task[i] else {
+                continue;
+            };
+            if !self.buildings.slots.is_live(site) || self.buildings.complete[site.index as usize] {
+                continue;
+            }
+            let b = site.index as usize;
+            let stats = self.data.building(self.buildings.btype[b]);
+            let center = building_center(self.buildings.anchor[b], stats.footprint);
+            let reach = (i32::from(stats.footprint.0.max(stats.footprint.1)) << 16) / 2 + 65536;
+            let d = center - self.units.pos[i];
+            if d.mag().to_bits() <= reach {
+                crew[b] += 1;
+            }
+        }
+        let rates = self.data.rules.builder_rate_pct.clone();
+        let live: Vec<u32> = self
+            .buildings
+            .slots
+            .iter_live()
+            .map(|id| id.index)
+            .collect();
+        for b in live {
+            let b = b as usize;
+            if self.buildings.complete[b] || crew[b] == 0 {
+                continue;
+            }
+            let n = (crew[b] as usize).min(rates.len() - 1);
+            self.buildings.progress[b] += rates[n];
+            let stats = self.data.building(self.buildings.btype[b]);
+            if self.buildings.progress[b] >= stats.build_time * 100 {
+                self.buildings.complete[b] = true;
+                self.buildings.hp[b] = stats.hp;
+                self.players[usize::from(self.buildings.player[b])].pop_cap += stats.pop_provided;
             }
         }
     }
@@ -461,7 +612,7 @@ impl Sim {
         let mut best: Option<(i64, u32)> = None;
         for id in self.buildings.slots.iter_live() {
             let b = id.index as usize;
-            if self.buildings.player[b] != player {
+            if self.buildings.player[b] != player || !self.buildings.complete[b] {
                 continue;
             }
             let stats = self.data.building(self.buildings.btype[b]);
@@ -523,14 +674,15 @@ impl Sim {
                     h.write_i32(0);
                 }
             }
-            let (task_tag, task_tile) = match self.units.task[i] {
-                Task::None => (0u8, (0u16, 0u16)),
-                Task::Gather { tile } => (1, tile),
-                Task::DropOff { resume } => (2, resume),
+            let (task_tag, ta, tb) = match self.units.task[i] {
+                Task::None => (0u8, 0u32, 0u32),
+                Task::Gather { tile } => (1, u32::from(tile.0), u32::from(tile.1)),
+                Task::DropOff { resume } => (2, u32::from(resume.0), u32::from(resume.1)),
+                Task::Build { site } => (3, site.index, site.generation),
             };
             h.write_u8(task_tag);
-            h.write_u16(task_tile.0);
-            h.write_u16(task_tile.1);
+            h.write_u32(ta);
+            h.write_u32(tb);
             h.write_u8(match self.units.carried_kind[i] {
                 ResourceKind::Food => 0,
                 ResourceKind::Wood => 1,
@@ -548,6 +700,8 @@ impl Sim {
             h.write_u16(self.buildings.anchor[i].x);
             h.write_u16(self.buildings.anchor[i].y);
             h.write_u32(self.buildings.hp[i]);
+            h.write_u32(self.buildings.progress[i]);
+            h.write_u8(u8::from(self.buildings.complete[i]));
             h.write_u8(self.buildings.queue[i].len() as u8);
             for (ut, remaining) in &self.buildings.queue[i] {
                 h.write_u8(ut.as_u8());
@@ -608,6 +762,13 @@ impl Sim {
             .slots
             .is_live(id)
             .then(|| self.units.task[id.index as usize])
+    }
+
+    pub fn building_complete(&self, id: SlotId) -> Option<bool> {
+        self.buildings
+            .slots
+            .is_live(id)
+            .then(|| self.buildings.complete[id.index as usize])
     }
 
     pub fn building_queue(&self, id: SlotId) -> Option<&[(UnitType, u32)]> {
@@ -686,6 +847,13 @@ impl Sim {
                     }
                 }
             }
+            CommandKind::Build {
+                units,
+                building,
+                anchor,
+            } => {
+                self.apply_build(cmd.player, units, *building, *anchor);
+            }
             CommandKind::Train { building, unit } => {
                 self.apply_train(cmd.player, *building, *unit);
             }
@@ -729,7 +897,7 @@ impl Sim {
             return;
         }
         let b = building.index as usize;
-        if self.buildings.queue[b].len() >= MAX_QUEUE {
+        if !self.buildings.complete[b] || self.buildings.queue[b].len() >= MAX_QUEUE {
             return;
         }
         if !self
@@ -898,6 +1066,18 @@ impl Sim {
 
     pub(crate) fn test_set_pop_used(&mut self, p: usize, v: u32) {
         self.players[p].pop_used = v;
+    }
+
+    pub(crate) fn test_set_player_wood(&mut self, p: usize, v: u32) {
+        self.players[p].wood = v;
+    }
+
+    pub(crate) fn test_set_progress(&mut self, row: usize, v: u32) {
+        self.buildings.progress[row] = v;
+    }
+
+    pub(crate) fn test_set_complete(&mut self, row: usize, v: bool) {
+        self.buildings.complete[row] = v;
     }
 
     pub(crate) fn test_set_rally(&mut self, row: usize, v: Option<Vec2Fx>) {
@@ -1414,6 +1594,157 @@ mod tests {
         let mut s = sim();
         s.test_set_rally(0, Some(tile_center(3, 3)));
         assert_ne!(s.state_hash(), base, "rally not hashed");
+    }
+
+    fn build_cmd(
+        player: u8,
+        units: Vec<SlotId>,
+        building: BuildingType,
+        anchor: (u16, u16),
+    ) -> PlayerCommand {
+        PlayerCommand {
+            player,
+            kind: CommandKind::Build {
+                units,
+                building,
+                anchor,
+            },
+        }
+    }
+
+    #[test]
+    fn villagers_build_a_house_and_pop_cap_grows() {
+        let mut s = sim();
+        let a = grass_anchor_near_tc(&s);
+        let villagers: Vec<SlotId> = s.live_unit_ids(0).into_iter().take(3).collect();
+        let wood0 = s.player(0).wood;
+        let cap0 = s.player(0).pop_cap;
+        let cost = GameData::load().building(BuildingType::House).cost_wood;
+        s.tick(&[build_cmd(0, villagers, BuildingType::House, (a.x, a.y))]);
+        assert_eq!(s.player(0).wood, wood0 - cost, "wood charged at placement");
+        assert!(s.nav_blocked(a.x, a.y), "site blocks nav immediately");
+        let site = *s.live_building_ids(0).last().unwrap();
+        assert_eq!(s.building_complete(site), Some(false));
+        for _ in 0..3000 {
+            s.tick(&[]);
+            if s.building_complete(site) == Some(true) {
+                break;
+            }
+        }
+        assert_eq!(
+            s.building_complete(site),
+            Some(true),
+            "house never finished"
+        );
+        assert_eq!(
+            s.player(0).pop_cap,
+            cap0 + 5,
+            "pop cap applied at completion"
+        );
+    }
+
+    #[test]
+    fn build_rejects_bad_placement_unaffordable_and_age_gates() {
+        let hash_after = |cmd: Option<PlayerCommand>, prep: fn(&mut Sim)| {
+            let mut s = sim();
+            prep(&mut s);
+            match cmd {
+                Some(c) => s.tick(core::slice::from_ref(&c)),
+                None => s.tick(&[]),
+            }
+            s.state_hash()
+        };
+        let s0 = sim();
+        let villagers: Vec<SlotId> = s0.live_unit_ids(0).into_iter().take(1).collect();
+        let tc_anchor = s0
+            .buildings_render()
+            .find(|(_, b, pl, _, _)| *b == BuildingType::TownCenter && *pl == 0)
+            .map(|(_, _, _, a, _)| a)
+            .unwrap();
+        let no_prep: fn(&mut Sim) = |_| {};
+        let baseline = hash_after(None, no_prep);
+        let on_tc = build_cmd(
+            0,
+            villagers.clone(),
+            BuildingType::House,
+            (tc_anchor.x, tc_anchor.y),
+        );
+        assert_eq!(hash_after(Some(on_tc), no_prep), baseline, "occupied tiles");
+
+        let a = grass_anchor_near_tc(&s0);
+        let broke: fn(&mut Sim) = |s| s.test_set_player_wood(0, 0);
+        let mut s = sim();
+        broke(&mut s);
+        let base_broke = {
+            s.tick(&[]);
+            s.state_hash()
+        };
+        assert_eq!(
+            hash_after(
+                Some(build_cmd(
+                    0,
+                    villagers.clone(),
+                    BuildingType::House,
+                    (a.x, a.y)
+                )),
+                broke
+            ),
+            base_broke,
+            "unaffordable"
+        );
+
+        let tower = build_cmd(0, villagers, BuildingType::Tower, (a.x, a.y));
+        assert_eq!(hash_after(Some(tower), no_prep), baseline, "tower is age 2");
+    }
+
+    #[test]
+    fn more_builders_finish_faster() {
+        let finish_ticks = |n: usize| -> u32 {
+            let mut s = sim();
+            let a = grass_anchor_near_tc(&s);
+            let crew: Vec<SlotId> = s.live_unit_ids(0).into_iter().take(n).collect();
+            s.tick(&[build_cmd(0, crew, BuildingType::House, (a.x, a.y))]);
+            let site = *s.live_building_ids(0).last().unwrap();
+            for t in 0..5000u32 {
+                s.tick(&[]);
+                if s.building_complete(site) == Some(true) {
+                    return t;
+                }
+            }
+            panic!("never completed with {n} builders");
+        };
+        assert!(
+            finish_ticks(3) < finish_ticks(1),
+            "three builders must beat one"
+        );
+    }
+
+    #[test]
+    fn incomplete_barracks_cannot_train() {
+        let mut s = sim();
+        let a = grass_anchor_near_tc(&s);
+        let v: Vec<SlotId> = s.live_unit_ids(0).into_iter().take(1).collect();
+        s.test_set_player_wood(0, 500);
+        s.tick(&[build_cmd(0, v, BuildingType::Barracks, (a.x, a.y))]);
+        let site = *s.live_building_ids(0).last().unwrap();
+        s.tick(&[]);
+        let food0 = s.player(0).food;
+        s.tick(&[train_cmd(0, site, UnitType::Militia)]);
+        assert_eq!(s.player(0).food, food0, "no charge on incomplete building");
+        assert!(s.building_queue(site).unwrap().is_empty());
+    }
+
+    #[test]
+    fn hash_is_sensitive_to_construction_fields() {
+        let base = sim().state_hash();
+
+        let mut s = sim();
+        s.test_set_progress(0, 55);
+        assert_ne!(s.state_hash(), base, "progress not hashed");
+
+        let mut s = sim();
+        s.test_set_complete(0, false);
+        assert_ne!(s.state_hash(), base, "complete flag not hashed");
     }
 
     #[test]

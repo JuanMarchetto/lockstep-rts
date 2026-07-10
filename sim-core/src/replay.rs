@@ -94,6 +94,17 @@ impl Replay {
                     out.extend_from_slice(&target.x.to_bits().to_le_bytes());
                     out.extend_from_slice(&target.y.to_bits().to_le_bytes());
                 }
+                CommandKind::Build {
+                    units,
+                    building,
+                    anchor,
+                } => {
+                    out.push(6);
+                    put_ids(&mut out, units);
+                    out.push(building.as_u8());
+                    out.extend_from_slice(&anchor.0.to_le_bytes());
+                    out.extend_from_slice(&anchor.1.to_le_bytes());
+                }
             }
         }
         out
@@ -158,6 +169,13 @@ impl Replay {
                 5 => CommandKind::SetRally {
                     building: c.slot_id()?,
                     target: Vec2Fx::new(Fx::from_bits(c.i32()?), Fx::from_bits(c.i32()?)),
+                },
+                6 => CommandKind::Build {
+                    units: c.ids()?,
+                    building: *sim_data::BUILDING_TYPES
+                        .get(usize::from(c.u8()?))
+                        .ok_or(ReplayError::Limits)?,
+                    anchor: (c.u16()?, c.u16()?),
                 },
                 _ => return Err(ReplayError::Limits),
             };
@@ -429,7 +447,7 @@ mod prop_tests {
             proptest::num::i32::ANY,
             proptest::num::i32::ANY,
             proptest::num::u8::ANY,
-            0u8..6,
+            0u8..7,
         )
             .prop_map(|(ids, tx, ty, player, variant)| PlayerCommand {
                 player,
@@ -457,12 +475,18 @@ mod prop_tests {
                         },
                         slot: player,
                     },
-                    _ => CommandKind::SetRally {
+                    5 => CommandKind::SetRally {
                         building: SlotId {
                             index: tx as u32,
                             generation: ty as u32,
                         },
                         target: Vec2Fx::new(Fx::from_bits(tx), Fx::from_bits(ty)),
+                    },
+                    _ => CommandKind::Build {
+                        units: ids,
+                        building: sim_data::BUILDING_TYPES
+                            [usize::from(player) % sim_data::N_BUILDING_TYPES],
+                        anchor: (tx as u16, ty as u16),
                     },
                 },
             });

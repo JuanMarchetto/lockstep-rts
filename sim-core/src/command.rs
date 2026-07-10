@@ -26,6 +26,11 @@ pub enum CommandKind {
         building: SlotId,
         target: Vec2Fx,
     },
+    Build {
+        units: Vec<SlotId>,
+        building: sim_data::BuildingType,
+        anchor: (u16, u16),
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
