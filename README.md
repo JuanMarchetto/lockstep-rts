@@ -33,7 +33,9 @@ Marginal cost ~zero: the determinism that lockstep already requires provides it.
 
 **E3 — browser 1v1** (SPEC-E3.md): two browsers (or native builds) play the same match through a WebSocket room relay (`relay` crate, `?room=` URLs); the transport is a plug — WebRTC is a swap, not a redesign. Verified live: two headless tabs, one relay, continuous cross-checked hashes, no desync.
 
-170+ tests. Pending: art identity (G-arte gate), audio, formation polish.
+**E4 — economic and defensive depth** (SPEC-E4.md): farms (renewable food, so long matches no longer starve on finite berries) and garrison (units shelter in the town center or towers; an occupied town center fires back). Both reuse the existing resource and combat paths, each with its own SIM_VERSION bump and regenerated golden.
+
+210+ tests. Client polish: function-readable art (each unit carries its weapon), wheel zoom, hover tooltips, a clickable command panel, difficulty levels (`?bot=easy|hard`), and fresh random maps per solo game (`?seed=N` pins one). Pending: art identity (G-arte gate), audio, bot garrison AI, larger-army chokepoint pathing.
 
 ## Workspace
 
@@ -41,8 +43,8 @@ Marginal cost ~zero: the determinism that lockstep already requires provides it.
 |---|---|
 | `fxmath` | Fixed-point vector math (I16F16, integer-exact magnitudes) |
 | `pathing` | Nav grid, bucket-queue Dijkstra integration fields, flow fields, steering separation |
-| `sim-data` | All balance as RON data: units, buildings, game rules |
-| `sim-core` | Pure deterministic simulation: terrain, entities, economy, combat, fog, replay format |
+| `sim-data` | All balance as RON data: units, buildings (incl. farms, garrison), game rules |
+| `sim-core` | Pure deterministic simulation: terrain, entities, economy, combat, fog, garrison, replay format |
 | `bots` | Scripted AI reading the player-visible state, emitting regular commands |
 | `sim-runner` | Headless CLI (`record` / `run` / `verify`), compiles to native and wasm32-wasip1 |
 | `lockstep` | Deterministic lockstep sessions: turns, input delay, wire protocol, desync detection |
@@ -58,10 +60,18 @@ Marginal cost ~zero: the determinism that lockstep already requires provides it.
 | `SPEC-E1.md` | E1: terrain, pathing, economy, combat, fog, bots, client |
 | `SPEC-E2.md` | E2: the lockstep crate — turns, wire protocol, Gate G3 |
 | `SPEC-E3.md` | E3: browser 1v1 over the WebSocket room relay |
+| `SPEC-E4.md` | E4: farms and garrison |
 
 Product/strategy design documents are maintained privately; technical specs are published per stage as they are implemented.
 
-## Playing 1v1 locally
+## Playing
+
+```
+cargo run -p client --release                          # vs bot, fresh random map
+cargo run -p client --release -- --bot hard --seed 7   # pick difficulty and pin the map
+```
+
+1v1 over the relay:
 
 ```
 cargo run -p relay --release                 # ws://127.0.0.1:9345
@@ -69,7 +79,7 @@ cargo run -p client --release -- --room a1   # player 1
 cargo run -p client --release -- --room a1   # player 2
 ```
 
-For browsers: serve `dist/` and open `http://localhost:PORT/?room=a1` in two tabs.
+For browsers: serve `dist/` and open `http://localhost:PORT/` (add `?room=a1` in two tabs for 1v1, `?bot=hard`, `?seed=N`).
 
 ## Next actions
 
