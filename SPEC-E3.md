@@ -4,6 +4,14 @@ Two browsers (or native builds) play the same match through the `lockstep` crate
 
 Why not WebRTC now: the client is a miniquad/macroquad wasm build loaded by miniquad's own JS glue; WebRTC crates (matchbox) require wasm-bindgen's generated loader — the two cannot share a binary. A relay over plain WebSockets works in both worlds today, keeps the reliable+ordered contract the session expects, and matches how many shipped RTS games actually run their traffic. Peer-to-peer is a transport swap, not a redesign.
 
+## Scope
+
+In: a `net` crate adapting a WebSocket relay to `lockstep::Transport`, the `relay` room server, room-based pairing, the seed/version handshake, client integration (lobby, desync/stall/peer-left banners), native + wasm builds.
+
+Out: matchmaking, more than 2 players, reconnection, spectators (replays already cover watching), TLS, auth.
+
+Known limitation of the dev relay: a peer that dies without closing its socket (pulled cable, killed process) holds its seat until the OS gives up on the TCP connection, and its opponent sits in "waiting for opponent". An idle timeout is the wrong fix — a lobby waits indefinitely by design, and a backgrounded browser tab stops rendering — so a real deployment wants a WebSocket ping with a tuned deadline, not a timer on inactivity.
+
 ## Components
 
 - `relay` (bin crate): a tiny room server. `ws://host:9345/<room>`; the first two sockets in a room are paired.

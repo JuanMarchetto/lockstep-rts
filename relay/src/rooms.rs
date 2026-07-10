@@ -1,3 +1,7 @@
+//! Room table for the dev relay: pairs two peers per room name and routes
+//! frames between them. A peer that dies without closing holds its seat
+//! until the OS closes the socket — see SPEC-E3's known limitations.
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
