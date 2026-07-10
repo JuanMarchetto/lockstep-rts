@@ -8,7 +8,7 @@ use sim_core::sim::{SIM_VERSION, Sim, SimConfig, data_hash, tile_center};
 use sim_core::terrain::MAP_SIDE;
 
 const USAGE: &str = "usage:
-  sim-runner record --seed <u64> --ticks <n> --out <file>
+  sim-runner record --seed <u64> --ticks <n> [--bots] --out <file>
   sim-runner run <replay> --hashes-out <file>
   sim-runner verify <replay> <hashes>";
 
@@ -56,7 +56,11 @@ fn cmd_record(args: &[String]) -> Result<String, String> {
         return Err(format!("--ticks {n_ticks} exceeds MAX_TICKS {MAX_TICKS}"));
     }
     let out = flag(args, "--out")?;
-    let replay = scripted_replay(seed, n_ticks);
+    let replay = if args.iter().any(|a| a == "--bots") {
+        bot_replay(seed, n_ticks)
+    } else {
+        scripted_replay(seed, n_ticks)
+    };
     fs::write(out, replay.encode()).map_err(|e| format!("write {out}: {e}"))?;
     Ok(format!(
         "recorded {n_ticks} ticks, {} commands -> {out}",
@@ -86,6 +90,33 @@ fn scripted_replay(seed: u64, n_ticks: u32) -> Replay {
             };
             records.push((t, cmd.clone()));
             batch.push(cmd);
+        }
+        sim.tick(&batch);
+    }
+    Replay {
+        header: ReplayHeader {
+            sim_version: SIM_VERSION,
+            data_hash: data_hash(),
+            seed,
+            n_ticks,
+        },
+        records,
+    }
+}
+
+// The E1 flagship golden: a full bot-vs-bot match, commands logged as they
+// are issued so the replay reproduces the exact game.
+fn bot_replay(seed: u64, n_ticks: u32) -> Replay {
+    let mut sim = Sim::new(SimConfig { seed });
+    let mut players = [bots::Bot::new(0), bots::Bot::new(1)];
+    let mut records = Vec::new();
+    for t in 0..n_ticks {
+        let mut batch = Vec::new();
+        for bot in players.iter_mut() {
+            batch.extend(bot.act(&sim));
+        }
+        for cmd in &batch {
+            records.push((t, cmd.clone()));
         }
         sim.tick(&batch);
     }

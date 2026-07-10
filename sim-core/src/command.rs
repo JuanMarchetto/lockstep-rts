@@ -38,6 +38,10 @@ pub enum CommandKind {
     AgeUp {
         building: SlotId,
     },
+    Repair {
+        units: Vec<SlotId>,
+        building: SlotId,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

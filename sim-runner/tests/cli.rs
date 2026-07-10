@@ -14,22 +14,26 @@ fn golden_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../golden")
 }
 
-fn record(seed: &str, ticks: &str, out: &PathBuf) {
-    let status = bin()
-        .args(["record", "--seed", seed, "--ticks", ticks])
-        .arg("--out")
-        .arg(out)
-        .status()
-        .unwrap();
+fn record_args(seed: &str, ticks: &str, out: &PathBuf, bots: bool) {
+    let mut cmd = bin();
+    cmd.args(["record", "--seed", seed, "--ticks", ticks]);
+    if bots {
+        cmd.arg("--bots");
+    }
+    let status = cmd.arg("--out").arg(out).status().unwrap();
     assert!(status.success());
+}
+
+fn record(seed: &str, ticks: &str, out: &PathBuf) {
+    record_args(seed, ticks, out, false);
 }
 
 #[test]
 fn record_is_deterministic_and_matches_committed_golden() {
     let a = tmp("det-a.lsr");
     let b = tmp("det-b.lsr");
-    record("20260709", "1000", &a);
-    record("20260709", "1000", &b);
+    record_args("20260709", "28000", &a, true);
+    record_args("20260709", "28000", &b, true);
     let bytes_a = fs::read(&a).unwrap();
     assert_eq!(
         bytes_a,

@@ -14,23 +14,24 @@ const HASH_BYTES: &[u8] = include_bytes!("../../golden/e0.lsr.hashes");
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 fn golden_replay_hashes_match_tick_by_tick() {
     let replay = Replay::decode(REPLAY_BYTES).expect("golden replay must decode");
-    assert_eq!(replay.header.n_ticks, 1000, "acceptance: 1000 ticks");
-    assert!(replay.records.len() >= 20, "acceptance: >=20 commands");
     assert!(
-        replay.records.last().unwrap().0 > 500,
+        replay.header.n_ticks >= 20_000,
+        "acceptance: a full bot-vs-bot match"
+    );
+    assert!(
+        replay.records.len() >= 500,
+        "acceptance: a real command stream, got {}",
+        replay.records.len()
+    );
+    assert!(
+        replay.records.last().unwrap().0 > replay.header.n_ticks / 2,
         "acceptance: commands distributed across the match"
     );
-    let mut targets: Vec<(i32, i32)> = replay
+    let has_variety = replay
         .records
         .iter()
-        .filter_map(|(_, c)| match &c.kind {
-            CommandKind::Move { target, .. } => Some((target.x.to_bits(), target.y.to_bits())),
-            _ => None,
-        })
-        .collect();
-    targets.sort_unstable();
-    targets.dedup();
-    assert!(targets.len() >= 20, "acceptance: >=20 distinct waypoints");
+        .any(|(_, c)| !matches!(&c.kind, CommandKind::Move { .. } | CommandKind::Stop { .. }));
+    assert!(has_variety, "acceptance: economy/combat commands present");
     assert_eq!(
         HASH_BYTES.len(),
         replay.header.n_ticks as usize * 8,

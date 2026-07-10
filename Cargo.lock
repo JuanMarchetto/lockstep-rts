@@ -74,6 +74,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bots"
+version = "0.1.0"
+dependencies = [
+ "sim-core",
+ "sim-data",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -733,6 +741,7 @@ dependencies = [
 name = "sim-runner"
 version = "0.1.0"
 dependencies = [
+ "bots",
  "sim-core",
 ]
 

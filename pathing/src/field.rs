@@ -82,10 +82,8 @@ pub fn integrate(nav: &NavGrid, goal: (u16, u16)) -> IntegrationField {
         h,
         cost: Vec::new(),
     };
-    if nav.is_blocked(i32::from(goal.0), i32::from(goal.1)) {
-        field.cost = cost;
-        return field;
-    }
+    // A blocked goal (e.g. attacking a building) is still seeded: the field
+    // pulls units to its passable rim, where melee reach takes over.
 
     const WINDOW: usize = 4;
     let mut buckets: [Vec<u32>; WINDOW] = Default::default();
@@ -232,14 +230,14 @@ mod tests {
     }
 
     #[test]
-    fn blocked_goal_yields_all_unreachable() {
+    fn blocked_goal_still_pulls_its_rim() {
         let nav = NavGrid::from_blocked_fn(3, 3, |x, y| x == 1 && y == 1);
         let f = integrate(&nav, (1, 1));
-        for y in 0..3 {
-            for x in 0..3 {
-                assert_eq!(f.cost_at(x, y), UNREACHABLE);
-            }
-        }
+        assert_eq!(f.cost_at(1, 1), 0);
+        assert_eq!(f.cost_at(0, 1), COST_STRAIGHT, "rim is reachable");
+        let flow = flow_from(&f, &nav);
+        let d = flow.dir_index_at(0, 0);
+        assert_ne!(d, NO_DIR, "outer tiles flow toward the rim");
     }
 
     #[test]
@@ -280,6 +278,11 @@ mod prop_tests {
             gx in 0u16..16,
             gy in 0u16..16,
         ) {
+            if nav.is_blocked(i32::from(gx), i32::from(gy)) {
+                // Rim tiles of a blocked goal have no passable downhill step
+                // by design; the dedicated rim test covers that case.
+                return Ok(());
+            }
             let f = integrate(&nav, (gx, gy));
             for y in 0..16u16 {
                 for x in 0..16u16 {
@@ -320,7 +323,10 @@ mod prop_tests {
         ) {
             let f = integrate(&nav, (gx, gy));
             let flow = flow_from(&f, &nav);
-            if f.cost_at(sx, sy) == UNREACHABLE || nav.is_blocked(i32::from(sx), i32::from(sy)) {
+            if f.cost_at(sx, sy) == UNREACHABLE
+                || nav.is_blocked(i32::from(sx), i32::from(sy))
+                || nav.is_blocked(i32::from(gx), i32::from(gy))
+            {
                 return Ok(());
             }
             let (mut x, mut y) = (sx, sy);

@@ -11,7 +11,7 @@ use crate::store::{SlotId, Slots};
 use crate::terrain::{MAP_SIDE, TerrainGrid, Tile, TilePos};
 
 pub const TICK_RATE: u32 = 20;
-pub const SIM_VERSION: u16 = 7;
+pub const SIM_VERSION: u16 = 8;
 pub const N_PLAYERS: usize = 2;
 
 const ARRIVE_RAW: i32 = 1 << 14;
@@ -591,7 +591,7 @@ impl Sim {
                 let fp = self.data.building(self.buildings.btype[b]).footprint;
                 (
                     building_center(self.buildings.anchor[b], fp),
-                    (i32::from(fp.0.max(fp.1)) << 16) / 2,
+                    (i32::from(fp.0.max(fp.1)) << 16) / 2 + (1 << 15),
                 )
             }),
         }
@@ -783,6 +783,30 @@ impl Sim {
                 }
             } else {
                 self.units.move_target[i] = Some(tpos);
+                // Opportunistic fire: a blocked attacker hits whatever enemy
+                // is already within reach instead of idling in the crowd.
+                if self.units.cooldown[i] == 0
+                    && let Some(nearby) = self.nearest_enemy_in_range(i)
+                {
+                    {
+                        self.units.cooldown[i] = ustats.attack_cooldown;
+                        let bonus = match nearby {
+                            CombatTarget::Unit(tid) => {
+                                let tclass = self
+                                    .data
+                                    .unit(self.units.utype[tid.index as usize])
+                                    .armor_class;
+                                self.data.bonus_vs(utype, tclass)
+                            }
+                            CombatTarget::Building(_) => {
+                                self.data.bonus_vs(utype, sim_data::ArmorClass::Building)
+                            }
+                        };
+                        let pierce =
+                            self.data.unit(utype).attack_kind == sim_data::AttackKind::Pierce;
+                        self.deal_damage(nearby, stats_attack, bonus, pierce);
+                    }
+                }
             }
         }
 
@@ -875,6 +899,39 @@ impl Sim {
                 *e |= v;
             }
         }
+    }
+
+    fn nearest_enemy_in_range(&self, i: usize) -> Option<CombatTarget> {
+        let me = self.units.player[i];
+        let pos = self.units.pos[i];
+        let range = i64::from(self.data.unit(self.units.utype[i]).attack_range_raw);
+        let mut best: Option<(i64, CombatTarget)> = None;
+        let unit_reach = range + (1 << 15);
+        for id in self.units.slots.iter_live() {
+            if self.units.player[id.index as usize] == me {
+                continue;
+            }
+            let d = self.units.pos[id.index as usize] - pos;
+            let dist = i64::from(d.mag().to_bits());
+            if dist <= unit_reach && best.is_none_or(|(bd, _)| dist < bd) {
+                best = Some((dist, CombatTarget::Unit(id)));
+            }
+        }
+        for id in self.buildings.slots.iter_live() {
+            let b = id.index as usize;
+            if self.buildings.player[b] == me {
+                continue;
+            }
+            let fp = self.data.building(self.buildings.btype[b]).footprint;
+            let center = building_center(self.buildings.anchor[b], fp);
+            let reach = range + (i64::from(fp.0.max(fp.1)) << 16) / 2 + (1 << 15);
+            let d = center - pos;
+            let dist = i64::from(d.mag().to_bits());
+            if dist <= reach && best.is_none_or(|(bd, _)| dist < bd) {
+                best = Some((dist, CombatTarget::Building(id)));
+            }
+        }
+        best.map(|(_, t)| t)
     }
 
     fn auto_acquire(&mut self, i: usize) {
@@ -1327,6 +1384,15 @@ impl Sim {
         self.nav.is_blocked(i32::from(x), i32::from(y))
     }
 
+    pub fn unit_is_idle(&self, id: SlotId) -> Option<bool> {
+        self.units.slots.is_live(id).then(|| {
+            let i = id.index as usize;
+            self.units.task[i] == Task::None
+                && self.units.move_target[i].is_none()
+                && self.units.combat_target[i].is_none()
+        })
+    }
+
     pub fn unit_pos(&self, id: SlotId) -> Option<Vec2Fx> {
         self.units
             .slots
@@ -1398,6 +1464,25 @@ impl Sim {
             }
             CommandKind::AgeUp { building } => {
                 self.apply_ageup(cmd.player, *building);
+            }
+            CommandKind::Repair { units, building } => {
+                // E1: repair resumes construction of own incomplete sites.
+                if !self.owns_building(cmd.player, *building)
+                    || self.buildings.complete[building.index as usize]
+                {
+                    return;
+                }
+                for id in units {
+                    if self.owns_unit(cmd.player, *id)
+                        && self.units.utype[id.index as usize] == UnitType::Villager
+                    {
+                        let i = id.index as usize;
+                        self.units.task[i] = Task::Build { site: *building };
+                        self.units.move_target[i] = None;
+                        self.units.work_timer[i] = 0;
+                        self.units.combat_target[i] = None;
+                    }
+                }
             }
             CommandKind::Train { building, unit } => {
                 self.apply_train(cmd.player, *building, *unit);
@@ -2682,6 +2767,78 @@ mod tests {
         let mut s = sim();
         s.test_set_explored(0, 120, 3);
         assert_ne!(s.state_hash(), base, "fog not hashed");
+    }
+
+    #[test]
+    fn repair_resumes_an_orphaned_construction_site() {
+        let mut s = sim();
+        let a = grass_anchor_near_tc(&s);
+        let villagers = s.live_unit_ids(0);
+        s.tick(&[build_cmd(
+            0,
+            vec![villagers[0]],
+            BuildingType::House,
+            (a.x, a.y),
+        )]);
+        let site = *s.live_building_ids(0).last().unwrap();
+        s.tick(&[move_cmd(0, vec![villagers[0]], tile_center(5, 5))]);
+        for _ in 0..600 {
+            s.tick(&[]);
+        }
+        assert_eq!(
+            s.building_complete(site),
+            Some(false),
+            "orphaned site must stall"
+        );
+        s.tick(&[PlayerCommand {
+            player: 0,
+            kind: CommandKind::Repair {
+                units: vec![villagers[1]],
+                building: site,
+            },
+        }]);
+        for _ in 0..3000 {
+            s.tick(&[]);
+            if s.building_complete(site) == Some(true) {
+                return;
+            }
+        }
+        panic!("repair never completed the site");
+    }
+
+    #[test]
+    fn repair_rejects_enemy_and_complete_buildings() {
+        let mut a = sim();
+        let mut b = sim();
+        let own = a.live_unit_ids(0);
+        let enemy_tc = a
+            .buildings_render()
+            .find(|(_, bt, pl, _, _)| *bt == BuildingType::TownCenter && *pl == 1)
+            .map(|(id, _, _, _, _)| id)
+            .unwrap();
+        a.tick(&[PlayerCommand {
+            player: 0,
+            kind: CommandKind::Repair {
+                units: own.clone(),
+                building: enemy_tc,
+            },
+        }]);
+        b.tick(&[]);
+        assert_eq!(a.state_hash(), b.state_hash(), "enemy repair is a noop");
+
+        let mut a = sim();
+        let mut b = sim();
+        let own_tc_id = own_tc(&a);
+        let own = a.live_unit_ids(0);
+        a.tick(&[PlayerCommand {
+            player: 0,
+            kind: CommandKind::Repair {
+                units: own,
+                building: own_tc_id,
+            },
+        }]);
+        b.tick(&[]);
+        assert_eq!(a.state_hash(), b.state_hash(), "complete repair is a noop");
     }
 
     #[test]

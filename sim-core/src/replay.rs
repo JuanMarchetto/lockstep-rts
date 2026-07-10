@@ -121,6 +121,12 @@ impl Replay {
                     out.extend_from_slice(&building.index.to_le_bytes());
                     out.extend_from_slice(&building.generation.to_le_bytes());
                 }
+                CommandKind::Repair { units, building } => {
+                    out.push(9);
+                    put_ids(&mut out, units);
+                    out.extend_from_slice(&building.index.to_le_bytes());
+                    out.extend_from_slice(&building.generation.to_le_bytes());
+                }
             }
         }
         out
@@ -202,6 +208,10 @@ impl Replay {
                     },
                 },
                 8 => CommandKind::AgeUp {
+                    building: c.slot_id()?,
+                },
+                9 => CommandKind::Repair {
+                    units: c.ids()?,
                     building: c.slot_id()?,
                 },
                 _ => return Err(ReplayError::Limits),
@@ -474,7 +484,7 @@ mod prop_tests {
             proptest::num::i32::ANY,
             proptest::num::i32::ANY,
             proptest::num::u8::ANY,
-            0u8..9,
+            0u8..10,
         )
             .prop_map(|(ids, tx, ty, player, variant)| PlayerCommand {
                 player,
@@ -529,7 +539,14 @@ mod prop_tests {
                             })
                         },
                     },
-                    _ => CommandKind::AgeUp {
+                    8 => CommandKind::AgeUp {
+                        building: SlotId {
+                            index: tx as u32,
+                            generation: ty as u32,
+                        },
+                    },
+                    _ => CommandKind::Repair {
+                        units: ids,
                         building: SlotId {
                             index: tx as u32,
                             generation: ty as u32,
