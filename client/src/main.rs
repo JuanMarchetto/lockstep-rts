@@ -361,7 +361,7 @@ async fn join_lobby(
         }
         clear_background(BLACK);
         center_text(
-            &format!("waiting for opponent — room \"{room}\""),
+            &format!("waiting for opponent - room \"{room}\""),
             32,
             WHITE,
             screen_height() / 2.0,
@@ -390,7 +390,7 @@ async fn join_lobby(
         for e in session.drain_events() {
             match e {
                 Event::VersionMismatch { .. } | Event::ConfigMismatch { .. } => {
-                    return Err("build mismatch — one side is stale".to_string());
+                    return Err("build mismatch - one side is stale".to_string());
                 }
                 Event::PeerLeft { .. } => return Err("opponent left the lobby".to_string()),
                 _ => {}
@@ -400,13 +400,16 @@ async fn join_lobby(
             return Ok((me, seed, session));
         }
         clear_background(BLACK);
-        center_text("starting…", 32, WHITE, screen_height() / 2.0);
+        center_text("starting...", 32, WHITE, screen_height() / 2.0);
         next_frame().await;
     }
 }
 
 #[macroquad::main(window_conf)]
 async fn main() {
+    // The default wasm hook logs an opaque PanicHookInfo; this one keeps
+    // the message and location readable in the browser console.
+    std::panic::set_hook(Box::new(|info| error!("{info}")));
     let data = GameData::load();
     let (me, seed, mut opponent) = match room_config() {
         Some((room, signal)) => match join_lobby(&room, &signal).await {
@@ -864,7 +867,7 @@ async fn main() {
             if let Some(msg) = &r.fault {
                 center_text(msg, 32, RED, view_h / 2.0 - 60.0);
             } else if r.waiting {
-                center_text("waiting for opponent…", 22, GRAY, 30.0);
+                center_text("waiting for opponent...", 22, GRAY, 30.0);
             }
         }
 
