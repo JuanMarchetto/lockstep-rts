@@ -20,9 +20,13 @@ const MAX_MESSAGE: usize = 32 * 1024;
 const MAX_CONNECTIONS: u64 = 64;
 
 fn main() {
-    let addr = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "127.0.0.1:9345".to_string());
+    // Address precedence: explicit CLI arg, then $PORT on 0.0.0.0 (the contract
+    // most free PaaS hosts inject), then the local dev default.
+    let addr = std::env::args().nth(1).unwrap_or_else(|| {
+        std::env::var("PORT")
+            .map(|p| format!("0.0.0.0:{p}"))
+            .unwrap_or_else(|_| "127.0.0.1:9345".to_string())
+    });
     let listener = TcpListener::bind(&addr).expect("bind relay address");
     println!("relay listening on ws://{addr}/<room>");
     let rooms = Arc::new(Mutex::new(Rooms::default()));
