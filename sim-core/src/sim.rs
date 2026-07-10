@@ -11,7 +11,7 @@ use crate::store::{SlotId, Slots};
 use crate::terrain::{MAP_SIDE, TerrainGrid, Tile, TilePos};
 
 pub const TICK_RATE: u32 = 20;
-pub const SIM_VERSION: u16 = 8;
+pub const SIM_VERSION: u16 = 9;
 pub const N_PLAYERS: usize = 2;
 
 const ARRIVE_RAW: i32 = 1 << 14;
@@ -65,6 +65,9 @@ pub struct Units {
     pub work_timer: Vec<u32>,
     pub combat_target: Vec<Option<CombatTarget>>,
     pub cooldown: Vec<u32>,
+    /// Attack-move destination: while set, the unit auto-engages en route
+    /// and resumes toward this point when its target dies.
+    pub attack_move: Vec<Option<Vec2Fx>>,
 }
 
 pub const MAX_QUEUE: usize = 5;
@@ -311,6 +314,7 @@ impl Sim {
             self.units.work_timer[i] = 0;
             self.units.combat_target[i] = None;
             self.units.cooldown[i] = 0;
+            self.units.attack_move[i] = None;
         } else {
             self.units.utype.push(utype);
             self.units.player.push(player);
@@ -323,6 +327,7 @@ impl Sim {
             self.units.work_timer.push(0);
             self.units.combat_target.push(None);
             self.units.cooldown.push(0);
+            self.units.attack_move.push(None);
         }
         id
     }
@@ -565,6 +570,7 @@ impl Sim {
                 self.units.combat_target[i] = Some(target);
                 self.units.task[i] = Task::None;
                 self.units.work_timer[i] = 0;
+                self.units.attack_move[i] = None;
             }
         }
     }
@@ -749,7 +755,7 @@ impl Sim {
             let Some(target) = self.units.combat_target[i] else {
                 if utype != UnitType::Villager
                     && self.units.task[i] == Task::None
-                    && self.units.move_target[i].is_none()
+                    && (self.units.move_target[i].is_none() || self.units.attack_move[i].is_some())
                 {
                     self.auto_acquire(i);
                 }
@@ -757,6 +763,9 @@ impl Sim {
             };
             let Some((tpos, extra_reach)) = self.resolve_target(target) else {
                 self.units.combat_target[i] = None;
+                if let Some(dest) = self.units.attack_move[i] {
+                    self.units.move_target[i] = Some(dest);
+                }
                 continue;
             };
             let ustats = self.data.unit(utype);
@@ -1213,6 +1222,18 @@ impl Sim {
             h.write_u32(ct_a);
             h.write_u32(ct_b);
             h.write_u32(self.units.cooldown[i]);
+            match self.units.attack_move[i] {
+                Some(t) => {
+                    h.write_u8(1);
+                    h.write_i32(t.x.to_bits());
+                    h.write_i32(t.y.to_bits());
+                }
+                None => {
+                    h.write_u8(0);
+                    h.write_i32(0);
+                    h.write_i32(0);
+                }
+            }
         }
         h.write_u32(self.buildings.slots.live_count());
         for id in self.buildings.slots.iter_live() {
@@ -1438,6 +1459,7 @@ impl Sim {
                         self.units.task[i] = Task::None;
                         self.units.work_timer[i] = 0;
                         self.units.combat_target[i] = None;
+                        self.units.attack_move[i] = None;
                     }
                 }
             }
@@ -1449,6 +1471,7 @@ impl Sim {
                         self.units.task[i] = Task::None;
                         self.units.work_timer[i] = 0;
                         self.units.combat_target[i] = None;
+                        self.units.attack_move[i] = None;
                     }
                 }
             }
@@ -1493,6 +1516,23 @@ impl Sim {
             CommandKind::SetRally { building, target } => {
                 if self.owns_building(cmd.player, *building) {
                     self.buildings.rally[building.index as usize] = Some(clamp_to_map(*target));
+                }
+            }
+            CommandKind::AttackMove { units, target } => {
+                let t = clamp_to_map(*target);
+                for id in units {
+                    if self.owns_unit(cmd.player, *id) {
+                        let i = id.index as usize;
+                        self.units.move_target[i] = Some(t);
+                        self.units.task[i] = Task::None;
+                        self.units.work_timer[i] = 0;
+                        self.units.combat_target[i] = None;
+                        // Villagers degrade to a plain move, mirroring the
+                        // idle auto-acquire exclusion.
+                        self.units.attack_move[i] = (self.units.utype[i] != UnitType::Villager
+                            && self.attack_of(i) > 0)
+                            .then_some(t);
+                    }
                 }
             }
             CommandKind::Gather { units, tile } => {
@@ -1603,6 +1643,11 @@ impl Sim {
                 let dist = d.mag();
                 if dist.to_bits() <= ARRIVE_RAW {
                     units.move_target[i] = None;
+                    // Only arrival at the attack-move destination itself ends
+                    // the mode; arriving at a chase waypoint must not.
+                    if units.attack_move[i] == Some(goal) {
+                        units.attack_move[i] = None;
+                    }
                 } else {
                     let speed = Fx::from_bits(data.unit(units.utype[i]).speed_raw);
                     let unit_tile = tile_of(pos);
@@ -1756,6 +1801,14 @@ impl Sim {
         anchor: TilePos,
     ) -> SlotId {
         self.spawn_building(btype, player, anchor)
+    }
+
+    pub(crate) fn test_set_attack_move(&mut self, row: usize, v: Option<Vec2Fx>) {
+        self.units.attack_move[row] = v;
+    }
+
+    pub(crate) fn test_attack_move(&self, row: usize) -> Option<Vec2Fx> {
+        self.units.attack_move[row]
     }
 
     pub(crate) fn test_move_target(&self, row: usize) -> Option<Vec2Fx> {
@@ -2597,6 +2650,163 @@ mod tests {
         let mut s = sim();
         s.test_set_result(Some(MatchResult::Winner(1)));
         assert_ne!(s.state_hash(), base, "match result not hashed");
+    }
+
+    fn attack_move_cmd(player: u8, units: Vec<SlotId>, target: Vec2Fx) -> PlayerCommand {
+        PlayerCommand {
+            player,
+            kind: CommandKind::AttackMove { units, target },
+        }
+    }
+
+    fn stop_cmd(player: u8, units: Vec<SlotId>) -> PlayerCommand {
+        PlayerCommand {
+            player,
+            kind: CommandKind::Stop { units },
+        }
+    }
+
+    // An open east-west grass corridor (len x 3 tiles) far from both town
+    // centers, so combat tests run without TC fire or defender interference.
+    fn open_corridor(s: &Sim, len: u16) -> (u16, u16) {
+        let tcs: Vec<TilePos> = s
+            .buildings_render()
+            .filter(|(_, b, _, _, _)| *b == BuildingType::TownCenter)
+            .map(|(_, _, _, a, _)| a)
+            .collect();
+        (1..MAP_SIDE - 1)
+            .flat_map(|y| (0..MAP_SIDE - len).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                (0..len).all(|dx| {
+                    (0..3).all(|dy| {
+                        let (tx, ty) = (x + dx, y - 1 + dy);
+                        s.terrain().tile(tx, ty) == Tile::Grass && !s.nav_blocked(tx, ty)
+                    })
+                }) && tcs.iter().all(|tc| {
+                    let dx = i32::from(x) + i32::from(len) / 2 - i32::from(tc.x);
+                    let dy = i32::from(y) - i32::from(tc.y);
+                    dx * dx + dy * dy > 24 * 24
+                })
+            })
+            .expect("no open corridor on this map")
+    }
+
+    #[test]
+    fn attack_move_engages_enemies_en_route() {
+        let mut s = sim();
+        let (x, y) = open_corridor(&s, 16);
+        // The enemy starts beyond militia LOS (5): only a unit that scans
+        // while moving can find it. Idle auto-acquire never would.
+        let militia = s.test_spawn_unit(UnitType::Militia, 0, tile_center(x, y));
+        let enemy = s.test_spawn_unit(UnitType::Villager, 1, tile_center(x + 8, y));
+        let hp0 = s.unit_hp(enemy).unwrap();
+        s.tick(&[attack_move_cmd(0, vec![militia], tile_center(x + 15, y))]);
+        for _ in 0..600 {
+            s.tick(&[]);
+            if s.unit_hp(enemy).is_none_or(|hp| hp < hp0) {
+                return;
+            }
+        }
+        let _ = militia;
+        panic!("attack-moving militia never engaged the enemy on its path");
+    }
+
+    #[test]
+    fn attack_move_resumes_toward_destination_after_the_kill() {
+        let mut s = sim();
+        let (x, y) = open_corridor(&s, 12);
+        let militia = s.test_spawn_unit(UnitType::Militia, 0, tile_center(x, y));
+        let enemy = s.test_spawn_unit(UnitType::Villager, 1, tile_center(x + 4, y + 1));
+        s.test_set_unit_hp(enemy.index as usize, 1);
+        let dest = tile_center(x + 10, y);
+        s.tick(&[attack_move_cmd(0, vec![militia], dest)]);
+        for _ in 0..1200 {
+            s.tick(&[]);
+        }
+        assert!(s.unit_hp(enemy).is_none(), "the blocker should die");
+        let d = dest - s.unit_pos(militia).unwrap();
+        assert!(
+            d.mag() < Fx::from_num(2),
+            "militia should resume and reach its destination, ended {:?} away",
+            d.mag()
+        );
+        assert_eq!(
+            s.test_attack_move(militia.index as usize),
+            None,
+            "arrival must clear attack-move mode"
+        );
+        assert_eq!(s.unit_is_idle(militia), Some(true));
+    }
+
+    #[test]
+    fn attack_move_for_villagers_is_a_plain_move() {
+        let mut a = sim();
+        let mut b = sim();
+        let (x, y) = open_corridor(&a, 12);
+        let va = a.test_spawn_unit(UnitType::Villager, 0, tile_center(x, y));
+        let vb = b.test_spawn_unit(UnitType::Villager, 0, tile_center(x, y));
+        let dest = tile_center(x + 8, y);
+        a.tick(&[move_cmd(0, vec![va], dest)]);
+        b.tick(&[attack_move_cmd(0, vec![vb], dest)]);
+        for _ in 0..400 {
+            a.tick(&[]);
+            b.tick(&[]);
+        }
+        assert_eq!(
+            a.state_hash(),
+            b.state_hash(),
+            "villager attack-move must equal plain move"
+        );
+    }
+
+    #[test]
+    fn move_and_stop_commands_cancel_attack_move() {
+        let (x, y) = open_corridor(&sim(), 12);
+        let dest = tile_center(x + 10, y);
+        let back = tile_center(x + 2, y);
+
+        let mut a = sim();
+        let mut b = sim();
+        let ma = a.test_spawn_unit(UnitType::Militia, 0, tile_center(x, y));
+        let mb = b.test_spawn_unit(UnitType::Militia, 0, tile_center(x, y));
+        a.tick(&[move_cmd(0, vec![ma], back)]);
+        b.tick(&[
+            attack_move_cmd(0, vec![mb], dest),
+            move_cmd(0, vec![mb], back),
+        ]);
+        for _ in 0..200 {
+            a.tick(&[]);
+            b.tick(&[]);
+        }
+        assert_eq!(
+            a.state_hash(),
+            b.state_hash(),
+            "Move must clear attack-move mode"
+        );
+
+        let mut a = sim();
+        let mut b = sim();
+        let ma = a.test_spawn_unit(UnitType::Militia, 0, tile_center(x, y));
+        let mb = b.test_spawn_unit(UnitType::Militia, 0, tile_center(x, y));
+        a.tick(&[stop_cmd(0, vec![ma])]);
+        b.tick(&[attack_move_cmd(0, vec![mb], dest), stop_cmd(0, vec![mb])]);
+        for _ in 0..200 {
+            a.tick(&[]);
+            b.tick(&[]);
+        }
+        assert_eq!(
+            a.state_hash(),
+            b.state_hash(),
+            "Stop must clear attack-move mode"
+        );
+    }
+
+    #[test]
+    fn hash_is_sensitive_to_attack_move_state() {
+        let base = sim().state_hash();
+        let mut s = sim();
+        s.test_set_attack_move(0, Some(Vec2Fx::new(Fx::from_num(3), Fx::from_num(4))));
+        assert_ne!(s.state_hash(), base, "attack-move destination not hashed");
     }
 
     fn ageup_cmd(player: u8, building: SlotId) -> PlayerCommand {

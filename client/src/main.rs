@@ -37,6 +37,7 @@ struct Ui {
     groups: [Vec<SlotId>; 4],
     drag_start: Option<Vec2>,
     build_mode: Option<BuildingType>,
+    attack_move_mode: bool,
     pending: Vec<PlayerCommand>,
 }
 
@@ -49,6 +50,7 @@ impl Ui {
             groups: Default::default(),
             drag_start: None,
             build_mode: None,
+            attack_move_mode: false,
             pending: Vec::new(),
         }
     }
@@ -267,8 +269,12 @@ async fn main() {
                 }
             }
         }
+        if is_key_pressed(KeyCode::A) && !ui.selection.is_empty() {
+            ui.attack_move_mode = true;
+        }
         if is_key_pressed(KeyCode::Escape) {
             ui.build_mode = None;
+            ui.attack_move_mode = false;
         }
         if is_key_pressed(KeyCode::S) {
             ui.pending.push(PlayerCommand {
@@ -315,6 +321,17 @@ async fn main() {
                         },
                     });
                     ui.build_mode = None;
+                } else if ui.attack_move_mode {
+                    if !ui.selection.is_empty() {
+                        ui.pending.push(PlayerCommand {
+                            player: ME,
+                            kind: CommandKind::AttackMove {
+                                units: ui.selection.clone(),
+                                target: Vec2Fx::new(Fx::from_num(w.x), Fx::from_num(w.y)),
+                            },
+                        });
+                    }
+                    ui.attack_move_mode = false;
                 } else {
                     ui.drag_start = Some(vec2(mouse.0, mouse.1));
                 }
@@ -352,6 +369,7 @@ async fn main() {
             }
         }
         if is_mouse_button_pressed(MouseButton::Right) && in_world {
+            ui.attack_move_mode = false;
             if let Some(b) = ui.selected_building {
                 ui.pending.push(PlayerCommand {
                     player: ME,
@@ -502,6 +520,14 @@ async fn main() {
             draw_rectangle(px.x, px.y, size.x, size.y, color);
         }
 
+        // attack-move cursor
+        if ui.attack_move_mode && in_world {
+            let m = vec2(mouse.0, mouse.1);
+            draw_circle_lines(m.x, m.y, 7.0, 1.5, Color::from_rgba(220, 60, 60, 220));
+            draw_line(m.x - 10.0, m.y, m.x + 10.0, m.y, 1.0, RED);
+            draw_line(m.x, m.y - 10.0, m.x, m.y + 10.0, 1.0, RED);
+        }
+
         // selection drag box
         if let Some(s) = ui.drag_start {
             let m = vec2(mouse.0, mouse.1);
@@ -566,7 +592,7 @@ async fn main() {
         } else if !selected_villagers(&sim, &ui).is_empty() {
             "right-click move/gather   Q house W barracks E mill R range T tower   S stop"
         } else if !ui.selection.is_empty() {
-            "right-click move/attack   S stop   ctrl+1-4 group"
+            "right-click move/attack   A attack-move   S stop   ctrl+1-4 group"
         } else {
             "left-click/drag select   1-4 recall group   arrows pan"
         };

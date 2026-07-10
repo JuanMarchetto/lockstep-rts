@@ -309,12 +309,12 @@ impl Bot {
 
         if t >= self.next_wave && military.len() >= WAVE_SIZE {
             self.next_wave = t + WAVE_PERIOD;
-            let kind =
-                self.hunt_target(sim, military.clone())
-                    .unwrap_or_else(|| CommandKind::Move {
-                        units: military.clone(),
-                        target: tile_center(MAP_SIDE - 1 - tc_anchor.x, MAP_SIDE - 1 - tc_anchor.y),
-                    });
+            let kind = self.hunt_target(sim, military.clone()).unwrap_or_else(|| {
+                CommandKind::AttackMove {
+                    units: military.clone(),
+                    target: tile_center(MAP_SIDE - 1 - tc_anchor.x, MAP_SIDE - 1 - tc_anchor.y),
+                }
+            });
             cmds.push(PlayerCommand { player: me, kind });
         }
 
@@ -343,7 +343,7 @@ impl Bot {
         self.scout_leg += 1;
         vec![PlayerCommand {
             player: me,
-            kind: CommandKind::Move {
+            kind: CommandKind::AttackMove {
                 units,
                 target: tile_center(wx, wy),
             },

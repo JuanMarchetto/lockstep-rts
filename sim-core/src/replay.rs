@@ -127,6 +127,12 @@ impl Replay {
                     out.extend_from_slice(&building.index.to_le_bytes());
                     out.extend_from_slice(&building.generation.to_le_bytes());
                 }
+                CommandKind::AttackMove { units, target } => {
+                    out.push(10);
+                    put_ids(&mut out, units);
+                    out.extend_from_slice(&target.x.to_bits().to_le_bytes());
+                    out.extend_from_slice(&target.y.to_bits().to_le_bytes());
+                }
             }
         }
         out
@@ -213,6 +219,10 @@ impl Replay {
                 9 => CommandKind::Repair {
                     units: c.ids()?,
                     building: c.slot_id()?,
+                },
+                10 => CommandKind::AttackMove {
+                    units: c.ids()?,
+                    target: Vec2Fx::new(Fx::from_bits(c.i32()?), Fx::from_bits(c.i32()?)),
                 },
                 _ => return Err(ReplayError::Limits),
             };
@@ -355,6 +365,16 @@ mod tests {
                         },
                     },
                 ),
+                (
+                    11,
+                    PlayerCommand {
+                        player: 0,
+                        kind: CommandKind::AttackMove {
+                            units: vec![sid(5, 1)],
+                            target,
+                        },
+                    },
+                ),
             ],
         }
     }
@@ -484,7 +504,7 @@ mod prop_tests {
             proptest::num::i32::ANY,
             proptest::num::i32::ANY,
             proptest::num::u8::ANY,
-            0u8..10,
+            0u8..11,
         )
             .prop_map(|(ids, tx, ty, player, variant)| PlayerCommand {
                 player,
@@ -545,12 +565,16 @@ mod prop_tests {
                             generation: ty as u32,
                         },
                     },
-                    _ => CommandKind::Repair {
+                    9 => CommandKind::Repair {
                         units: ids,
                         building: SlotId {
                             index: tx as u32,
                             generation: ty as u32,
                         },
+                    },
+                    _ => CommandKind::AttackMove {
+                        units: ids,
+                        target: Vec2Fx::new(Fx::from_bits(tx), Fx::from_bits(ty)),
                     },
                 },
             });

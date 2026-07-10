@@ -93,6 +93,8 @@ AgeUp       { building }
 Stop        { units }
 ```
 
+`AttackMove` semantics: military units move toward the target scanning for enemies (same LOS rule as idle auto-acquire), chase and fight whatever they find, then resume toward the stored destination; arrival at the destination ends the mode. Villagers degrade to a plain `Move`. Any subsequent explicit order (`Move`/`Stop`/`Attack`) cancels the mode.
+
 Every command validates ownership (`player` field vs entity owner), aliveness, age requirements and affordability **inside the sim**; invalid commands are no-ops (property: they never mutate state). Encodings extend the E0 record format with one cmd byte per variant; golden replays regenerate (SIM_VERSION bumps with every behavior change during E1 — the byte-identity CLI test forces each regen to be conscious).
 
 ## Bots (crate `bots`)

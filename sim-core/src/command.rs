@@ -42,6 +42,10 @@ pub enum CommandKind {
         units: Vec<SlotId>,
         building: SlotId,
     },
+    AttackMove {
+        units: Vec<SlotId>,
+        target: Vec2Fx,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
