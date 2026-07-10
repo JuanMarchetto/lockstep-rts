@@ -21,6 +21,44 @@ const PANIC_RADIUS: u16 = 7;
 /// Scripted build-order bot. Reads the sim through its public view and only
 /// targets what its player has explored; emits the same commands a human
 /// client would.
+/// Difficulty as data: every knob the state machine consults.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BotProfile {
+    pub decision_period: u32,
+    pub wave_period: u32,
+    pub wave_size: usize,
+    pub max_villagers: usize,
+    pub defends: bool,
+    pub banks_for_age2: bool,
+}
+
+impl BotProfile {
+    pub const EASY: BotProfile = BotProfile {
+        decision_period: 50,
+        wave_period: 2400,
+        wave_size: 4,
+        max_villagers: 10,
+        defends: false,
+        banks_for_age2: false,
+    };
+    pub const NORMAL: BotProfile = BotProfile {
+        decision_period: DECISION_PERIOD,
+        wave_period: WAVE_PERIOD,
+        wave_size: WAVE_SIZE,
+        max_villagers: MAX_VILLAGERS,
+        defends: true,
+        banks_for_age2: true,
+    };
+    pub const HARD: BotProfile = BotProfile {
+        decision_period: 15,
+        wave_period: 1100,
+        wave_size: 9,
+        max_villagers: 20,
+        defends: true,
+        banks_for_age2: true,
+    };
+}
+
 pub struct Bot {
     player: u8,
     data: GameData,
@@ -28,23 +66,29 @@ pub struct Bot {
     scout_leg: usize,
     explore_leg: usize,
     recall_until: u32,
+    profile: BotProfile,
 }
 
 impl Bot {
     pub fn new(player: u8) -> Bot {
+        Bot::with_profile(player, BotProfile::NORMAL)
+    }
+
+    pub fn with_profile(player: u8, profile: BotProfile) -> Bot {
         Bot {
             player,
             data: GameData::load(),
-            next_wave: WAVE_PERIOD,
+            next_wave: profile.wave_period,
             scout_leg: 0,
             explore_leg: 0,
             recall_until: 0,
+            profile,
         }
     }
 
     pub fn act(&mut self, sim: &Sim) -> Vec<PlayerCommand> {
         let t = sim.tick_count();
-        if t % DECISION_PERIOD != u32::from(self.player) {
+        if t % self.profile.decision_period != u32::from(self.player) {
             return Vec::new();
         }
         let me = self.player;
@@ -97,6 +141,9 @@ impl Bot {
         let mut intruder: Option<(u16, SlotId, (u16, u16))> = None;
         let mut intruders = 0usize;
         for (id, _, pl, pos) in sim.units_render() {
+            if !self.profile.defends {
+                break;
+            }
             if pl == me {
                 continue;
             }
@@ -362,7 +409,7 @@ impl Bot {
         let vill_cost = self.data.unit(UnitType::Villager).cost_food;
         let tc_queue = sim.building_queue(tc_id).map_or(0, |q| q.len());
         let researching = sim.building_researching(tc_id) == Some(None);
-        if villagers.len() < MAX_VILLAGERS
+        if villagers.len() < self.profile.max_villagers
             && tc_queue < 2
             && researching
             && ps.food >= vill_cost + FOOD_RESERVE
@@ -460,8 +507,10 @@ impl Bot {
             };
             // A mature economy banks food for age II instead of bleeding it
             // into militia: rams are the only way matches actually end.
-            let saving_for_age2 =
-                ps.age == 1 && villagers.len() >= 12 && military.len() >= WAVE_SIZE;
+            let saving_for_age2 = self.profile.banks_for_age2
+                && ps.age == 1
+                && villagers.len() >= 12
+                && military.len() >= self.profile.wave_size;
             let stats = self.data.unit(unit);
             if !(saving_for_age2 && stats.cost_food > 0)
                 && ps.food >= stats.cost_food + FOOD_RESERVE
@@ -484,8 +533,8 @@ impl Bot {
             });
         }
 
-        if !defending && t >= self.next_wave && military.len() >= WAVE_SIZE {
-            self.next_wave = t + WAVE_PERIOD;
+        if !defending && t >= self.next_wave && military.len() >= self.profile.wave_size {
+            self.next_wave = t + self.profile.wave_period;
             let kind = self.hunt_target(sim, military.clone()).unwrap_or_else(|| {
                 CommandKind::AttackMove {
                     units: military.clone(),

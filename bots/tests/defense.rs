@@ -61,3 +61,33 @@ fn a_raided_bot_kills_the_raider_and_keeps_its_villagers() {
         "the raid must not gut the economy: {villagers_left} villagers left"
     );
 }
+
+/// The easy profile does not fight back: raids succeed against it.
+#[test]
+fn an_easy_bot_does_not_defend() {
+    let mut sim = Sim::new(SimConfig { seed: SEED });
+    let mut bot = Bot::with_profile(0, bots::BotProfile::EASY);
+    let home = tc_anchor(&sim, 0);
+    let raider = scout_of(&sim, 1);
+    sim.tick(&[PlayerCommand {
+        player: 1,
+        kind: CommandKind::Move {
+            units: vec![raider],
+            target: tile_center(home.0 + 2, home.1 + 5),
+        },
+    }]);
+    for _ in 0..2000 {
+        let cmds = bot.act(&sim);
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(&c.kind, CommandKind::Attack { .. })),
+            "easy bots let raiders through"
+        );
+        sim.tick(&cmds);
+    }
+    assert!(
+        sim.unit_hp(raider).is_some(),
+        "the raider must survive easy"
+    );
+}

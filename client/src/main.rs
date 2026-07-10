@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use bots::Bot;
+use bots::{Bot, BotProfile};
 use lockstep::{Event, Session, SessionConfig, TurnConfig};
 use macroquad::prelude::*;
 use net::WsTransport;
@@ -17,7 +17,8 @@ const TICK_DT: f32 = 1.0 / TICK_RATE as f32;
 const MAX_PENDING_TIME: f32 = 0.25;
 const CAM_SPEED: f32 = 480.0;
 const MINIMAP_PX: f32 = 160.0;
-const PANEL_H: f32 = 88.0;
+const PANEL_H: f32 = 116.0;
+const BTN: f32 = 36.0;
 const DEFAULT_SIGNAL: &str = "ws://127.0.0.1:9345";
 
 const PLAYER_COLORS: [Color; 2] = [GOLD, SKYBLUE];
@@ -657,6 +658,103 @@ fn decode_step(step: &lockstep::TurnInputs) -> Result<Vec<PlayerCommand>, String
     Ok(batch)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PanelAction {
+    Build(BuildingType),
+    Train(SlotId, UnitType),
+    AgeUp(SlotId),
+    Stop,
+    AttackMove,
+}
+
+struct PanelButton {
+    x: f32,
+    action: PanelAction,
+    hotkey: char,
+    enabled: bool,
+    label: String,
+}
+
+fn cost_label(name: &str, food: u32, wood: u32) -> String {
+    match (food, wood) {
+        (0, 0) => name.to_string(),
+        (f, 0) => format!("{name} - {f} food"),
+        (0, w) => format!("{name} - {w} wood"),
+        (f, w) => format!("{name} - {f} food {w} wood"),
+    }
+}
+
+/// The clickable actions for the current selection; mirrors the hotkeys.
+fn panel_buttons(sim: &Sim, data: &GameData, me: u8, ui: &Ui) -> Vec<PanelButton> {
+    let ps = sim.player(me);
+    let mut out: Vec<PanelButton> = Vec::new();
+    if let Some(b) = ui.selected_building {
+        let Some((_, bt, ..)) = sim.buildings_render().find(|(id, ..)| *id == b) else {
+            return out;
+        };
+        if sim.building_complete(b) == Some(true) {
+            let keys = ['Q', 'W', 'E', 'R'];
+            for (i, ut) in data.building(bt).trains.iter().take(4).enumerate() {
+                let st = data.unit(*ut);
+                out.push(PanelButton {
+                    x: 0.0,
+                    action: PanelAction::Train(b, *ut),
+                    hotkey: keys[i],
+                    enabled: ps.age >= st.age && ps.food >= st.cost_food && ps.wood >= st.cost_wood,
+                    label: cost_label(&format!("{ut:?}"), st.cost_food, st.cost_wood),
+                });
+            }
+            if bt == BuildingType::TownCenter && ps.age == 1 {
+                out.push(PanelButton {
+                    x: 0.0,
+                    action: PanelAction::AgeUp(b),
+                    hotkey: 'A',
+                    enabled: ps.food >= data.rules.age2_cost_food,
+                    label: cost_label("Age II", data.rules.age2_cost_food, 0),
+                });
+            }
+        }
+    } else if !ui.selection.is_empty() {
+        if !selected_villagers(sim, ui).is_empty() {
+            let builds = [
+                (BuildingType::House, 'Q'),
+                (BuildingType::Barracks, 'W'),
+                (BuildingType::Mill, 'E'),
+                (BuildingType::ArcheryRange, 'R'),
+                (BuildingType::Tower, 'T'),
+            ];
+            for (bt, key) in builds {
+                let st = data.building(bt);
+                out.push(PanelButton {
+                    x: 0.0,
+                    action: PanelAction::Build(bt),
+                    hotkey: key,
+                    enabled: ps.age >= st.age && ps.wood >= st.cost_wood,
+                    label: cost_label(&format!("{bt:?}"), 0, st.cost_wood),
+                });
+            }
+        }
+        out.push(PanelButton {
+            x: 0.0,
+            action: PanelAction::AttackMove,
+            hotkey: 'A',
+            enabled: true,
+            label: "Attack-move".to_string(),
+        });
+        out.push(PanelButton {
+            x: 0.0,
+            action: PanelAction::Stop,
+            hotkey: 'S',
+            enabled: true,
+            label: "Stop".to_string(),
+        });
+    }
+    for (i, b) in out.iter_mut().enumerate() {
+        b.x = MINIMAP_PX + 16.0 + i as f32 * (BTN + 6.0);
+    }
+    out
+}
+
 /// Three panel lines describing the current selection: what it is, its
 /// health, and what it is doing or holding.
 fn panel_info(sim: &Sim, data: &GameData, ui: &Ui) -> (String, String, String) {
@@ -760,6 +858,32 @@ fn seed_config() -> Option<u64> {
             .trim_start_matches('?')
             .split('&')
             .find_map(|pair| pair.strip_prefix("seed=").and_then(|v| v.parse().ok()))
+    }
+}
+
+/// --bot easy|normal|hard natively, ?bot= in the browser.
+fn bot_config() -> (BotProfile, &'static str) {
+    let name;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        name = args
+            .iter()
+            .position(|a| a == "--bot")
+            .and_then(|i| args.get(i + 1))
+            .cloned();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        name = net::location_search()
+            .trim_start_matches('?')
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("bot=").map(str::to_string));
+    }
+    match name.as_deref() {
+        Some("easy") => (BotProfile::EASY, "easy"),
+        Some("hard") => (BotProfile::HARD, "hard"),
+        _ => (BotProfile::NORMAL, "normal"),
     }
 }
 
@@ -885,6 +1009,7 @@ async fn main() {
     // the message and location readable in the browser console.
     std::panic::set_hook(Box::new(|info| error!("{info}")));
     let data = GameData::load();
+    let mut bot_label = "";
     let (me, seed, mut opponent) = match room_config() {
         Some((room, signal)) => match join_lobby(&room, &signal).await {
             Ok((me, seed, session)) => (
@@ -900,11 +1025,15 @@ async fn main() {
             ),
             Err(msg) => error_screen(msg).await,
         },
-        None => (
-            0,
-            seed_config().unwrap_or_else(entropy_seed),
-            Opponent::Bot(Box::new(Bot::new(1))),
-        ),
+        None => {
+            let (profile, label) = bot_config();
+            bot_label = label;
+            (
+                0,
+                seed_config().unwrap_or_else(entropy_seed),
+                Opponent::Bot(Box::new(Bot::with_profile(1, profile))),
+            )
+        }
     };
     let mut sim = Sim::new(SimConfig { seed });
     let mut terrain_tex = terrain_texture(&sim);
@@ -964,6 +1093,11 @@ async fn main() {
         );
 
         let w = world_of_mouse(&ui);
+        let buttons = panel_buttons(&sim, &data, me, &ui);
+        let btn_y = view_h + 8.0;
+        let hover_btn = buttons.iter().find(|b| {
+            mouse.0 >= b.x && mouse.0 < b.x + BTN && mouse.1 >= btn_y && mouse.1 < btn_y + BTN
+        });
 
         // hotkeys
         if let Some(b) = ui.selected_building {
@@ -1039,6 +1173,34 @@ async fn main() {
         }
 
         // mouse
+        if is_mouse_button_pressed(MouseButton::Left)
+            && !in_world
+            && !in_minimap
+            && let Some(b) = hover_btn
+            && b.enabled
+        {
+            match b.action {
+                PanelAction::Build(bt) => {
+                    ui.build_mode = Some(bt);
+                    ui.attack_move_mode = false;
+                }
+                PanelAction::Train(building, unit) => ui.pending.push(PlayerCommand {
+                    player: me,
+                    kind: CommandKind::Train { building, unit },
+                }),
+                PanelAction::AgeUp(building) => ui.pending.push(PlayerCommand {
+                    player: me,
+                    kind: CommandKind::AgeUp { building },
+                }),
+                PanelAction::Stop => ui.pending.push(PlayerCommand {
+                    player: me,
+                    kind: CommandKind::Stop {
+                        units: ui.selection.clone(),
+                    },
+                }),
+                PanelAction::AttackMove => ui.attack_move_mode = true,
+            }
+        }
         if is_mouse_button_pressed(MouseButton::Left) {
             if in_minimap {
                 let scale = MINIMAP_PX / f32::from(MAP_SIDE);
@@ -1403,7 +1565,66 @@ async fn main() {
             ps.pop_cap.min(data.rules.pop_ceiling),
             ps.age
         );
-        draw_text(hud, MINIMAP_PX + 16.0, view_h + 24.0, 22.0, WHITE);
+        draw_text(hud, MINIMAP_PX + 16.0, view_h + 62.0, 22.0, WHITE);
+        for b in &buttons {
+            let bg = if b.enabled {
+                Color::from_rgba(36, 40, 50, 255)
+            } else {
+                Color::from_rgba(24, 24, 28, 255)
+            };
+            draw_rectangle(b.x, btn_y, BTN, BTN, bg);
+            draw_rectangle_lines(b.x, btn_y, BTN, BTN, 1.5, DARKGRAY);
+            let c = vec2(b.x + BTN / 2.0, btn_y + BTN / 2.0);
+            match b.action {
+                PanelAction::Build(bt) => building_glyph(
+                    bt,
+                    vec2(b.x + 5.0, btn_y + 5.0),
+                    vec2(BTN - 10.0, BTN - 10.0),
+                    1.0,
+                ),
+                PanelAction::Train(_, ut) => unit_marker(ut, vec2(c.x, c.y + 1.0), GOLD, 2.0),
+                PanelAction::AgeUp(_) => {
+                    let d = measure_text("II", None, 24, 1.0);
+                    draw_text("II", c.x - d.width / 2.0, c.y + 8.0, 24.0, GOLD);
+                }
+                PanelAction::Stop => draw_rectangle(
+                    c.x - 6.0,
+                    c.y - 6.0,
+                    12.0,
+                    12.0,
+                    Color::from_rgba(200, 70, 70, 255),
+                ),
+                PanelAction::AttackMove => {
+                    draw_circle_lines(c.x, c.y, 8.0, 1.5, Color::from_rgba(220, 60, 60, 255));
+                    draw_line(c.x - 11.0, c.y, c.x + 11.0, c.y, 1.0, RED);
+                    draw_line(c.x, c.y - 11.0, c.x, c.y + 11.0, 1.0, RED);
+                }
+            }
+            draw_text(
+                b.hotkey.to_string(),
+                b.x + BTN - 10.0,
+                btn_y + BTN - 4.0,
+                14.0,
+                GRAY,
+            );
+            if !b.enabled {
+                draw_rectangle(b.x, btn_y, BTN, BTN, Color::from_rgba(0, 0, 0, 120));
+            }
+        }
+        if let Some(b) = hover_btn {
+            draw_rectangle_lines(b.x, btn_y, BTN, BTN, 1.5, WHITE);
+            let dims = measure_text(&b.label, None, 16, 1.0);
+            let (tx, ty) = (mouse.0 + 14.0, mouse.1 - 10.0);
+            draw_rectangle(
+                tx - 3.0,
+                ty - 12.0,
+                dims.width + 6.0,
+                16.0,
+                Color::from_rgba(10, 10, 12, 210),
+            );
+            draw_text(&b.label, tx, ty, 16.0, WHITE);
+        }
+
         let (title, info1, info2) = panel_info(&sim, &data, &ui);
         if !title.is_empty() {
             let x0 = screen_width() - 320.0;
@@ -1428,16 +1649,21 @@ async fn main() {
         } else {
             "left-click/drag select   1-4 recall group   arrows pan   wheel zoom"
         };
-        draw_text(help, MINIMAP_PX + 16.0, view_h + 50.0, 18.0, GRAY);
+        draw_text(help, MINIMAP_PX + 16.0, view_h + 86.0, 18.0, GRAY);
         draw_text(
             format!(
-                "seed {}   tick {}   hash {:016x}",
+                "seed {}   tick {}   hash {:016x}{}",
                 seed,
                 sim.tick_count(),
-                sim.state_hash()
+                sim.state_hash(),
+                if bot_label.is_empty() {
+                    String::new()
+                } else {
+                    format!("   bot {bot_label}")
+                }
             ),
             MINIMAP_PX + 16.0,
-            view_h + 74.0,
+            view_h + 108.0,
             16.0,
             DARKGRAY,
         );
