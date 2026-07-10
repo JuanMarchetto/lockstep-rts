@@ -10,3 +10,4 @@ sim-core = { path = "../sim-core" }
 
 [dev-dependencies]
 lockstep = { path = "../lockstep" }
+sim-data = { path = "../sim-data" }
