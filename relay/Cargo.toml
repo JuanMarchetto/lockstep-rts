@@ -6,8 +6,8 @@ license.workspace = true
 description = "Dev WebSocket room relay: pairs two peers per room and forwards frames verbatim."
 
 [dependencies]
+net = { path = "../net" }
 tungstenite = "0.24"
 
 [dev-dependencies]
 lockstep = { path = "../lockstep" }
-net = { path = "../net" }

@@ -212,11 +212,7 @@ impl Remote {
         let pt = self.session.next_turn();
         if self.consulted_turn != Some(pt) {
             self.consulted_turn = Some(pt);
-            let cmds = std::mem::take(pending);
-            if !cmds.is_empty() && !self.session.submit_local(&encode_batch(&cmds)) {
-                self.fault = Some("local command overflow".to_string());
-                return false;
-            }
+            self.submit_fitting(pending);
         }
         if self.queued_ticks.is_empty()
             && let Some(step) = self.session.try_step()
@@ -229,13 +225,12 @@ impl Remote {
                     }
                 }
                 Err(msg) => {
-                    self.fault = Some(msg);
+                    self.fail(msg);
                     return false;
                 }
             }
         }
         let Some(batch) = self.queued_ticks.pop_front() else {
-            self.collect_events();
             self.waiting = true;
             return false;
         };
@@ -252,26 +247,51 @@ impl Remote {
         true
     }
 
+    /// Submits as many leading commands as fit in one turn payload; the rest
+    /// ride the next turn. A local overflow must never end the match — after
+    /// a long stall a player's clicks pile up, and dropping the game for it
+    /// would punish the wrong side.
+    fn submit_fitting(&mut self, pending: &mut Vec<PlayerCommand>) {
+        if pending.is_empty() {
+            return;
+        }
+        let mut n = pending.len();
+        while n > 0 && !self.session.submit_local(&encode_batch(&pending[..n])) {
+            n -= 1;
+        }
+        // A single command larger than the payload cap can never be sent;
+        // the pop ceiling puts this out of reach of honest play.
+        pending.drain(..n.max(1));
+    }
+
     fn collect_events(&mut self) {
         for e in self.session.drain_events() {
             match e {
                 Event::Desync { tick, ours, theirs } => {
-                    self.fault = Some(format!(
+                    self.fail(format!(
                         "DESYNC at tick {tick}: {ours:016x} vs {theirs:016x}"
                     ));
                 }
-                Event::PeerLeft { .. } => {
-                    self.fault = Some("opponent left the match".to_string());
-                }
+                Event::PeerLeft { .. } => self.fail("opponent left the match".to_string()),
                 Event::ProtocolViolation { reason } => {
-                    self.fault = Some(format!("protocol violation: {reason}"));
+                    self.fail(format!("protocol violation: {reason}"));
                 }
                 Event::VersionMismatch { .. } | Event::ConfigMismatch { .. } => {
-                    self.fault = Some("build mismatch between peers".to_string());
+                    self.fail("build mismatch between peers".to_string());
                 }
                 Event::Started { .. } | Event::Stalled { .. } => {}
             }
         }
+    }
+
+    /// Records the first fault and tells the peer, so an opponent whose own
+    /// session is healthy sees PeerLeft instead of stalling forever.
+    fn fail(&mut self, reason: String) {
+        if self.fault.is_some() {
+            return;
+        }
+        self.fault = Some(reason);
+        self.session.leave();
     }
 }
 

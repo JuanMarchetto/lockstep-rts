@@ -1,9 +1,9 @@
 //! WebSocket relay transport for the lockstep session.
 //!
-//! The relay protocol is three control frames plus verbatim data: on join
-//! the relay sends `[0xFE, player]`, when the room fills both peers get
-//! `[0xFC]`, and a departed counterpart surfaces as `[0xFD]`. Everything
-//! else forwards untouched between the two peers of a room.
+//! Relay-to-client framing is tagged, so a hostile peer can never forge a
+//! control frame: forwarded peer bytes always arrive as `[DATA] ++ payload`,
+//! while `[HELLO, seat]`, `[PAIRED]` and `[GONE]` can only come from the
+//! relay itself. Client-to-relay frames are raw — the relay never reads them.
 
 // deny, not forbid: the wasm shim needs one FFI module of unsafe.
 #![deny(unsafe_code)]
@@ -23,28 +23,44 @@ mod shim;
 #[cfg(target_arch = "wasm32")]
 pub use shim::{ShimSocket as Socket, connect, location_search};
 
-pub const HELLO: u8 = 0xFE;
-pub const GONE: u8 = 0xFD;
+pub const DATA: u8 = 0x00;
 pub const PAIRED: u8 = 0xFC;
+pub const GONE: u8 = 0xFD;
+pub const HELLO: u8 = 0xFE;
+
+/// The only seats a relay room has.
+pub const MAX_SEAT: u8 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RelayFrame<'a> {
-    Hello { player: u8 },
+    Hello {
+        player: u8,
+    },
     Paired,
     Gone,
     Data(&'a [u8]),
+    /// Not producible by an honest relay; dropped.
+    Invalid,
 }
 
-/// Classifies a raw relay frame. Control frames have exact lengths; anything
-/// else — including a data frame that happens to start with a control byte —
-/// is data, because control frames are exactly [tag] or [tag, player].
+/// Classifies a relay frame. Control frames have exact shapes and can only
+/// originate at the relay; everything a peer sends arrives DATA-tagged.
 pub fn classify(frame: &[u8]) -> RelayFrame<'_> {
     match frame {
-        [HELLO, player] => RelayFrame::Hello { player: *player },
+        [HELLO, player] if *player <= MAX_SEAT => RelayFrame::Hello { player: *player },
         [PAIRED] => RelayFrame::Paired,
         [GONE] => RelayFrame::Gone,
-        other => RelayFrame::Data(other),
+        [DATA, payload @ ..] => RelayFrame::Data(payload),
+        _ => RelayFrame::Invalid,
     }
+}
+
+/// Wraps a client payload as the relay forwards it.
+pub fn data_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 1);
+    out.push(DATA);
+    out.extend_from_slice(payload);
+    out
 }
 
 #[cfg(test)]
@@ -59,14 +75,36 @@ mod tests {
     }
 
     #[test]
-    fn near_misses_are_data() {
-        assert_eq!(classify(&[HELLO]), RelayFrame::Data(&[HELLO]));
+    fn data_frames_carry_the_tag_and_roundtrip() {
         assert_eq!(
-            classify(&[GONE, 0, 1]),
-            RelayFrame::Data(&[GONE, 0, 1]),
-            "lockstep frames never start with 0xFD, but the classifier must not guess"
+            classify(&data_frame(&[1, 2, 3])),
+            RelayFrame::Data(&[1, 2, 3])
         );
-        assert_eq!(classify(&[]), RelayFrame::Data(&[]));
-        assert_eq!(classify(&[0, 1, 2]), RelayFrame::Data(&[0, 1, 2]));
+        assert_eq!(classify(&data_frame(&[])), RelayFrame::Data(&[]));
+    }
+
+    #[test]
+    fn a_peer_cannot_forge_control_frames() {
+        // Whatever a hostile peer sends, the relay tags it as data — the
+        // control shapes are unreachable from the peer side.
+        for spoof in [vec![HELLO, 0], vec![GONE], vec![PAIRED], vec![HELLO, 9]] {
+            match classify(&data_frame(&spoof)) {
+                RelayFrame::Data(p) => assert_eq!(p, &spoof[..]),
+                other => panic!("peer payload {spoof:?} escaped as {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_and_out_of_range_frames_are_invalid() {
+        assert_eq!(classify(&[]), RelayFrame::Invalid, "zero-length frame");
+        assert_eq!(classify(&[HELLO]), RelayFrame::Invalid);
+        assert_eq!(
+            classify(&[HELLO, 2]),
+            RelayFrame::Invalid,
+            "a room has two seats"
+        );
+        assert_eq!(classify(&[GONE, 0]), RelayFrame::Invalid);
+        assert_eq!(classify(&[0x7F, 1]), RelayFrame::Invalid);
     }
 }

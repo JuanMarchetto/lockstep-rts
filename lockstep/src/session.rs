@@ -77,10 +77,31 @@ pub struct Session<T: Transport> {
     theirs: VecDeque<(u32, u64)>,
     desynced: bool,
     last_stall: Option<(u32, PlayerId)>,
+    left: bool,
 }
 
 impl<T: Transport> Session<T> {
     pub fn new(cfg: SessionConfig, transport: T) -> Session<T> {
+        // Configuration is programmer input, not wire input: a bad value is a
+        // bug, and every one of these silently deadlocks or panics later.
+        assert!(cfg.n_players >= 2, "n_players must be at least 2");
+        assert!(
+            cfg.local_player < cfg.n_players,
+            "local_player must be below n_players"
+        );
+        assert!(
+            cfg.turn.input_delay >= 1,
+            "input_delay must be at least 1, or turn 0 waits on itself"
+        );
+        assert!(
+            cfg.turn.input_delay < crate::turn::MAX_AHEAD,
+            "input_delay must be below MAX_AHEAD"
+        );
+        assert!(
+            cfg.turn.ticks_per_turn >= 1,
+            "ticks_per_turn must be at least 1"
+        );
+        assert!(cfg.turn.hash_period >= 1, "hash_period must be at least 1");
         Session {
             scheduler: TurnScheduler::new(cfg.n_players, cfg.turn.input_delay),
             cfg,
@@ -93,6 +114,7 @@ impl<T: Transport> Session<T> {
             theirs: VecDeque::new(),
             desynced: false,
             last_stall: None,
+            left: false,
         }
     }
 
@@ -165,8 +187,9 @@ impl<T: Transport> Session<T> {
     }
 
     fn handle(&mut self, msg: Msg) {
-        // Idle sessions accept only Start: on an ordered transport an honest
-        // host's Start precedes everything else it sends.
+        // Before Start only Start and Bye are meaningful: on an ordered
+        // transport an honest host's Start precedes everything else it sends,
+        // and a peer may abandon the lobby at any moment.
         if self.seed.is_none() && !matches!(msg, Msg::Start { .. } | Msg::Bye { .. }) {
             self.events.push(Event::ProtocolViolation {
                 reason: "frame before Start",
@@ -398,6 +421,16 @@ impl<T: Transport> Session<T> {
                 self.theirs.pop_front();
             }
         }
+    }
+
+    /// Announces departure so the peer sees `PeerLeft` instead of stalling
+    /// until its socket dies. Idempotent; the session keeps working.
+    pub fn leave(&mut self) {
+        if self.left {
+            return;
+        }
+        self.left = true;
+        self.say_goodbye();
     }
 
     pub fn drain_events(&mut self) -> Vec<Event> {
@@ -820,6 +853,50 @@ mod tests {
             "got {events:?}"
         );
         assert!(!events.iter().any(|e| matches!(e, Event::PeerLeft { .. })));
+    }
+
+    #[test]
+    #[should_panic(expected = "input_delay must be at least 1")]
+    fn zero_input_delay_would_self_deadlock() {
+        let (ta, _) = PairTransport::pair();
+        let mut c = cfg(0);
+        c.turn.input_delay = 0;
+        Session::new(c, ta);
+    }
+
+    #[test]
+    #[should_panic(expected = "input_delay must be below MAX_AHEAD")]
+    fn input_delay_past_the_horizon_is_rejected() {
+        let (ta, _) = PairTransport::pair();
+        let mut c = cfg(0);
+        c.turn.input_delay = crate::turn::MAX_AHEAD;
+        Session::new(c, ta);
+    }
+
+    #[test]
+    #[should_panic(expected = "local_player must be below n_players")]
+    fn local_player_outside_the_roster_is_rejected() {
+        let (ta, _) = PairTransport::pair();
+        let mut c = cfg(0);
+        c.local_player = 2;
+        Session::new(c, ta);
+    }
+
+    #[test]
+    fn leave_tells_the_peer_and_is_idempotent() {
+        let (mut host, mut guest) = started_pair();
+        host.leave();
+        host.leave();
+        guest.pump();
+        let events = guest.drain_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| **e == Event::PeerLeft { player: 0 })
+                .count(),
+            1,
+            "one goodbye, got {events:?}"
+        );
     }
 
     #[test]

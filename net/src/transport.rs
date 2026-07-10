@@ -13,6 +13,8 @@ pub enum SocketPoll {
 /// The minimal socket surface WsTransport needs; implemented by the native
 /// tungstenite client, the wasm JS shim, and test fakes.
 pub trait RelaySocket {
+    /// Must consume the frame it returns: `update` polls until `Empty`, so a
+    /// frame left at the queue head spins forever.
     fn poll_frame(&mut self) -> SocketPoll;
     fn send_frame(&mut self, bytes: &[u8]);
     fn is_open(&self) -> bool;
@@ -48,10 +50,15 @@ impl<S: RelaySocket> WsTransport<S> {
         loop {
             match self.sock.poll_frame() {
                 SocketPoll::Frame(frame) => match classify(&frame) {
-                    RelayFrame::Hello { player } => self.local_player = Some(player),
+                    // Latched: the relay seats a client once, and a replayed
+                    // or corrupted hello must not move it.
+                    RelayFrame::Hello { player } => {
+                        self.local_player.get_or_insert(player);
+                    }
                     RelayFrame::Paired => self.paired = true,
                     RelayFrame::Gone => self.remote_left(),
-                    RelayFrame::Data(_) => self.inbox.push_back(frame),
+                    RelayFrame::Data(payload) => self.inbox.push_back(payload.to_vec()),
+                    RelayFrame::Invalid => {}
                 },
                 SocketPoll::Empty => break,
                 SocketPoll::Closed => {
@@ -60,6 +67,10 @@ impl<S: RelaySocket> WsTransport<S> {
                 }
             }
         }
+        self.flush();
+    }
+
+    fn flush(&mut self) {
         while self.sock.is_open() {
             let Some(frame) = self.outbuf.pop_front() else {
                 break;
@@ -73,10 +84,10 @@ impl<S: RelaySocket> WsTransport<S> {
             return;
         }
         self.gone = true;
-        // 1v1: the counterpart is the other seat. Unseated transports have
-        // no remote to mourn.
+        // 1v1: the counterpart holds the other seat. An unseated transport
+        // never had a remote to mourn.
         if let Some(me) = self.local_player {
-            self.inbox.push_back(Msg::Bye { player: 1 - me }.encode());
+            self.inbox.push_back(Msg::Bye { player: me ^ 1 }.encode());
         }
     }
 
@@ -99,12 +110,7 @@ impl<S: RelaySocket> WsTransport<S> {
 impl<S: RelaySocket> Transport for WsTransport<S> {
     fn send(&mut self, msg: &[u8]) {
         self.outbuf.push_back(msg.to_vec());
-        while self.sock.is_open() {
-            let Some(frame) = self.outbuf.pop_front() else {
-                break;
-            };
-            self.sock.send_frame(&frame);
-        }
+        self.flush();
     }
 
     fn poll(&mut self) -> Option<Vec<u8>> {
@@ -118,7 +124,7 @@ impl<S: RelaySocket> Transport for WsTransport<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GONE, HELLO, PAIRED};
+    use crate::{GONE, HELLO, PAIRED, data_frame};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -191,14 +197,14 @@ mod tests {
     }
 
     #[test]
-    fn data_frames_flow_through_poll() {
+    fn data_frames_flow_through_poll_untagged() {
         let sock = FakeSocket::default();
         let mut t = WsTransport::new(sock.clone());
         {
             let mut s = sock.0.borrow_mut();
             s.open = true;
             s.incoming.push_back(vec![HELLO, 0]);
-            s.incoming.push_back(vec![9, 9, 9]);
+            s.incoming.push_back(data_frame(&[9, 9, 9]));
         }
         t.update();
         assert_eq!(t.poll(), Some(vec![9, 9, 9]));
@@ -221,6 +227,49 @@ mod tests {
         let bye = Msg::Bye { player: 1 }.encode();
         assert_eq!(t.poll(), Some(bye));
         assert_eq!(t.poll(), None, "one goodbye is enough");
+    }
+
+    #[test]
+    fn the_seat_is_latched_at_the_first_hello() {
+        let sock = FakeSocket::default();
+        let mut t = WsTransport::new(sock.clone());
+        {
+            let mut s = sock.0.borrow_mut();
+            s.open = true;
+            s.incoming.push_back(vec![HELLO, 1]);
+            // A relay would never re-seat; a replayed frame must not either.
+            s.incoming.push_back(vec![HELLO, 0]);
+        }
+        t.update();
+        assert_eq!(t.local_player(), Some(1));
+    }
+
+    #[test]
+    fn invalid_frames_are_dropped_not_forwarded() {
+        let sock = FakeSocket::default();
+        let mut t = WsTransport::new(sock.clone());
+        {
+            let mut s = sock.0.borrow_mut();
+            s.open = true;
+            s.incoming.push_back(vec![HELLO, 0]);
+            s.incoming.push_back(vec![]);
+            s.incoming.push_back(vec![0x7F, 1, 2]);
+            s.incoming.push_back(data_frame(&[4]));
+        }
+        t.update();
+        assert_eq!(t.poll(), Some(vec![4]), "only the tagged frame survives");
+        assert_eq!(t.poll(), None);
+        assert!(!t.is_dead(), "junk is not a disconnect");
+    }
+
+    #[test]
+    fn an_unseated_transport_dies_without_synthesizing_a_bye() {
+        let sock = FakeSocket::default();
+        let mut t = WsTransport::new(sock.clone());
+        sock.0.borrow_mut().closed = true;
+        t.update();
+        assert!(t.is_dead());
+        assert_eq!(t.poll(), None, "no seat means no counterpart to mourn");
     }
 
     #[test]

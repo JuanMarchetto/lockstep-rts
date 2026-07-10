@@ -14,7 +14,7 @@ mod turn;
 mod wire;
 
 pub use session::{Event, PairTransport, Session, SessionConfig, Transport, TurnInputs};
-pub use turn::{InsertError, TurnBatch, TurnConfig, TurnScheduler};
+pub use turn::{InsertError, MAX_AHEAD, TurnBatch, TurnConfig, TurnScheduler};
 pub use wire::{MAX_PAYLOAD, MAX_TURN, Msg, WireError};
 
 pub type PlayerId = u8;

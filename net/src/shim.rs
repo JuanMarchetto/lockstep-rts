@@ -42,10 +42,10 @@ impl RelaySocket for ShimSocket {
     fn poll_frame(&mut self) -> SocketPoll {
         let n = unsafe { net_ws_recv_len(self.handle) };
         if n >= 0 {
+            // Unconditional take, including n == 0: peeking without popping
+            // would hand the same frame back forever (RelaySocket contract).
             let mut buf = vec![0u8; n as usize];
-            if n > 0 {
-                unsafe { net_ws_recv_take(self.handle, buf.as_mut_ptr()) };
-            }
+            unsafe { net_ws_recv_take(self.handle, buf.as_mut_ptr()) };
             return SocketPoll::Frame(buf);
         }
         if unsafe { net_ws_state(self.handle) } == 2 {

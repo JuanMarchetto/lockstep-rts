@@ -25,13 +25,25 @@ fn pump_until<S: RelaySocket>(
     }
 }
 
+/// Kills the relay even when an assertion unwinds out of the test.
+struct Relay(std::process::Child);
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
 #[test]
 fn two_sessions_over_the_live_relay_stay_in_lockstep() {
     let addr = "127.0.0.1:39345";
-    let mut server = std::process::Command::new(env!("CARGO_BIN_EXE_relay"))
-        .arg(addr)
-        .spawn()
-        .expect("spawn relay");
+    let _server = Relay(
+        std::process::Command::new(env!("CARGO_BIN_EXE_relay"))
+            .arg(addr)
+            .spawn()
+            .expect("spawn relay"),
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     std::thread::sleep(Duration::from_millis(300));
 
@@ -68,8 +80,6 @@ fn two_sessions_over_the_live_relay_stay_in_lockstep() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    server.kill().ok();
-    server.wait().ok();
 
     let n = host_turns.len().min(guest_turns.len());
     assert!(n >= 12, "sessions barely stepped: {n}");

@@ -2518,7 +2518,7 @@ mod tests {
     fn idle_military_auto_acquires_nearby_enemies() {
         let mut s = sim();
         let spot = grass_anchor_near_tc(&s);
-        let militia = s.test_spawn_unit(UnitType::Militia, 0, tile_center(spot.x, spot.y));
+        s.test_spawn_unit(UnitType::Militia, 0, tile_center(spot.x, spot.y));
         let intruder = s.test_spawn_unit(UnitType::Scout, 1, tile_center(spot.x + 2, spot.y));
         let hp0 = s.unit_hp(intruder).unwrap();
         for _ in 0..200 {
@@ -2527,7 +2527,6 @@ mod tests {
                 return;
             }
         }
-        let _ = militia;
         panic!("idle militia never engaged the intruder");
     }
 
@@ -2707,7 +2706,6 @@ mod tests {
                 return;
             }
         }
-        let _ = militia;
         panic!("attack-moving militia never engaged the enemy on its path");
     }
 

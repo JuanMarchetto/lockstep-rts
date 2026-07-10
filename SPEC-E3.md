@@ -6,7 +6,20 @@ Why not WebRTC now: the client is a miniquad/macroquad wasm build loaded by mini
 
 ## Components
 
-- `relay` (bin crate): a tiny room server. `ws://host:9345/<room>`; the first two sockets in a room are paired. On join, the relay sends one binary **hello frame** `[0xFE, player_id]` (0 = first joiner = lockstep host); when the second peer arrives both receive a **paired frame** `[0xFC]` — the host must not `Start` into an empty room. Every subsequent binary frame from one peer is forwarded verbatim to the other. On a disconnect the counterpart receives a **gone frame** `[0xFD]` and its socket is closed. A third socket joining an occupied room is refused (close). No persistence, no auth, no TLS — a dev/demo relay.
+- `relay` (bin crate): a tiny room server. `ws://host:9345/<room>`; the first two sockets in a room are paired.
+
+  **Relay→client framing is tagged**, so a hostile peer can never forge a control frame:
+
+  ```
+  [0x00] ++ payload   data forwarded from the counterpart
+  [0xFE, seat]        hello — the seat this client was assigned (0 hosts)
+  [0xFC]              paired — both peers present; the host may now Start
+  [0xFD]              gone — the counterpart left
+  ```
+
+  Client→relay frames are raw lockstep bytes; the relay never reads them. Anything else a client receives (unknown tag, empty frame, seat > 1) is dropped as invalid. A third socket joining an occupied room is refused.
+
+  Bounds: 32 KiB max WebSocket message, 256-frame outbound backlog per connection, 64 concurrent sockets. A peer that stops draining is evicted rather than buffered. No persistence, no auth, no TLS — a dev/demo relay.
 - `net` (lib crate): `WsTransport` implementing `lockstep::Transport`.
   - Native: `tungstenite` over a non-blocking `TcpStream`; no async runtime.
   - wasm: a miniquad JS plugin (`js/net_shim.js`, vendored next to `mq_js_bundle.js`) exposing connect/state/send/recv over the browser `WebSocket`, bridged with `sapp-jsutils`. The same plugin exposes `location.search` so the client can read `?room=`.
@@ -23,7 +36,9 @@ Why not WebRTC now: the client is a miniquad/macroquad wasm build loaded by mini
 
 ## Command bytes on the wire
 
-A turn's payload is `sim_core::replay::encode_batch` of that turn's local commands — the replay record codec, no second serializer. Remote payloads that fail `decode_batch`, or remote commands whose `player` field is not the remote's player id, freeze the match like a desync (cheating guard: peers only speak for themselves, enforced above the sim). Payloads are capped by `lockstep::MAX_PAYLOAD`; the client drops-and-logs past the cap — unreachable by honest play at 16 KiB per 100 ms.
+A turn's payload is `sim_core::replay::encode_batch` of that turn's local commands — the replay record codec, no second serializer. Remote payloads that fail `decode_batch`, or remote commands whose `player` field is not the remote's player id, freeze the match like a desync (cheating guard: peers only speak for themselves, enforced above the sim). Payloads are capped by `lockstep::MAX_PAYLOAD`; commands past the cap ride the next turn rather than faulting the match — a stall makes clicks pile up, and the local player should not lose the game for it.
+
+Any client that faults (desync, protocol violation, decode failure) calls `Session::leave`, so the healthy peer sees `PeerLeft` instead of stalling on a partner that will never speak again.
 
 ## Testing
 

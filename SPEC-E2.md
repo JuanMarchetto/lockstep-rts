@@ -52,7 +52,10 @@ impl<T: Transport> Session<T> {
     pub fn pump(&mut self);                             // drain transport into tables
     pub fn try_step(&mut self) -> Option<TurnInputs>;   // Some ⇒ execute one turn
     pub fn report_hash(&mut self, tick: u32, hash: u64);
+    pub fn leave(&mut self);                               // announce departure (idempotent)
     pub fn drain_events(&mut self) -> Vec<Event>;
+    pub fn next_turn(&self) -> u32;
+    pub fn config(&self) -> SessionConfig;
 }
 
 pub enum Event {
@@ -65,6 +68,8 @@ pub enum Event {
     PeerLeft { player: PlayerId },
 }
 ```
+
+`SessionConfig` is programmer input, not wire input: `Session::new` asserts `n_players ≥ 2`, `local_player < n_players`, `1 ≤ input_delay < MAX_AHEAD`, `ticks_per_turn ≥ 1`, `hash_period ≥ 1`. Each violation otherwise deadlocks or panics later — `input_delay = 0` makes turn 0 wait on input it can only send by stepping turn 0.
 
 `TurnInputs` carries the turn number and `(PlayerId, Vec<u8>)` pairs sorted by player id. The transport contract is reliable + ordered (WebRTC reliable datachannel, TCP, or the in-memory test pair); the protocol still tolerates duplicates and never panics on garbage.
 
