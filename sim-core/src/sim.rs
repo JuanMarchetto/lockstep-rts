@@ -3,7 +3,7 @@ use pathing::nav::NavGrid;
 use pathing::steer::{TileBuckets, separation};
 use sim_data::{BuildingType, GameData, ResourceKind, UnitType};
 
-use crate::command::{CommandKind, PlayerCommand};
+use crate::command::{CombatTarget, CommandKind, PlayerCommand};
 use crate::fx::{Fx, Vec2Fx};
 use crate::hash::StateHasher;
 use crate::rng::Pcg32;
@@ -11,7 +11,7 @@ use crate::store::{SlotId, Slots};
 use crate::terrain::{MAP_SIDE, TerrainGrid, Tile, TilePos};
 
 pub const TICK_RATE: u32 = 20;
-pub const SIM_VERSION: u16 = 5;
+pub const SIM_VERSION: u16 = 6;
 pub const N_PLAYERS: usize = 2;
 
 const ARRIVE_RAW: i32 = 1 << 14;
@@ -63,6 +63,8 @@ pub struct Units {
     pub carried_kind: Vec<ResourceKind>,
     pub carried: Vec<u16>,
     pub work_timer: Vec<u32>,
+    pub combat_target: Vec<Option<CombatTarget>>,
+    pub cooldown: Vec<u32>,
 }
 
 pub const MAX_QUEUE: usize = 5;
@@ -81,6 +83,13 @@ pub struct Buildings {
     /// Construction progress in percent-ticks; target = build_time * 100.
     pub progress: Vec<u32>,
     pub complete: Vec<bool>,
+    pub cooldown: Vec<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MatchResult {
+    Winner(u8),
+    Draw,
 }
 
 pub struct Sim {
@@ -98,6 +107,7 @@ pub struct Sim {
     buildings: Buildings,
     /// Remaining resource per tile (Forest/Berries tiles only, 0 elsewhere).
     resources: Vec<u16>,
+    result: Option<MatchResult>,
 }
 
 pub fn data_hash() -> u64 {
@@ -184,6 +194,7 @@ impl Sim {
             units: Units::default(),
             buildings: Buildings::default(),
             resources,
+            result: None,
         };
         for (p, start) in starts.iter().enumerate() {
             sim.spawn_start(p as u8, *start);
@@ -235,6 +246,8 @@ impl Sim {
             self.units.carried_kind[i] = ResourceKind::Food;
             self.units.carried[i] = 0;
             self.units.work_timer[i] = 0;
+            self.units.combat_target[i] = None;
+            self.units.cooldown[i] = 0;
         } else {
             self.units.utype.push(utype);
             self.units.player.push(player);
@@ -245,6 +258,8 @@ impl Sim {
             self.units.carried_kind.push(ResourceKind::Food);
             self.units.carried.push(0);
             self.units.work_timer.push(0);
+            self.units.combat_target.push(None);
+            self.units.cooldown.push(0);
         }
         id
     }
@@ -291,6 +306,7 @@ impl Sim {
             self.buildings.rally[i] = None;
             self.buildings.progress[i] = 0;
             self.buildings.complete[i] = complete;
+            self.buildings.cooldown[i] = 0;
         } else {
             self.buildings.btype.push(btype);
             self.buildings.player.push(player);
@@ -300,6 +316,7 @@ impl Sim {
             self.buildings.rally.push(None);
             self.buildings.progress.push(0);
             self.buildings.complete.push(complete);
+            self.buildings.cooldown.push(0);
         }
         id
     }
@@ -311,6 +328,7 @@ impl Sim {
         self.economy_tick();
         self.construction_tick();
         self.production_tick();
+        self.combat_tick();
         self.move_units();
         self.tick_count += 1;
     }
@@ -459,6 +477,275 @@ impl Sim {
             self.units.move_target[i] = None;
             self.units.work_timer[i] = 0;
         }
+    }
+
+    fn apply_attack(&mut self, player: u8, units: &[SlotId], target: CombatTarget) {
+        let valid_enemy = match target {
+            CombatTarget::Unit(id) => {
+                self.units.slots.is_live(id) && self.units.player[id.index as usize] != player
+            }
+            CombatTarget::Building(id) => {
+                self.buildings.slots.is_live(id)
+                    && self.buildings.player[id.index as usize] != player
+            }
+        };
+        if !valid_enemy {
+            return;
+        }
+        for id in units {
+            if self.owns_unit(player, *id) && self.attack_of(id.index as usize) > 0 {
+                let i = id.index as usize;
+                self.units.combat_target[i] = Some(target);
+                self.units.task[i] = Task::None;
+                self.units.work_timer[i] = 0;
+            }
+        }
+    }
+
+    fn attack_of(&self, i: usize) -> u32 {
+        let stats = self.data.unit(self.units.utype[i]);
+        let mut attack = stats.attack;
+        if self.players[usize::from(self.units.player[i])].age >= 2 {
+            attack += stats.age2_attack_bonus;
+        }
+        attack
+    }
+
+    // Target position, extra reach and a still-valid flag for a combat target.
+    fn resolve_target(&self, target: CombatTarget) -> Option<(Vec2Fx, i32)> {
+        match target {
+            CombatTarget::Unit(id) => self
+                .units
+                .slots
+                .is_live(id)
+                .then(|| (self.units.pos[id.index as usize], 1 << 15)),
+            CombatTarget::Building(id) => self.buildings.slots.is_live(id).then(|| {
+                let b = id.index as usize;
+                let fp = self.data.building(self.buildings.btype[b]).footprint;
+                (
+                    building_center(self.buildings.anchor[b], fp),
+                    (i32::from(fp.0.max(fp.1)) << 16) / 2,
+                )
+            }),
+        }
+    }
+
+    fn deal_damage(&mut self, target: CombatTarget, raw_attack: u32, bonus: u32, pierce: bool) {
+        match target {
+            CombatTarget::Unit(id) => {
+                if !self.units.slots.is_live(id) {
+                    return;
+                }
+                let i = id.index as usize;
+                let stats = self.data.unit(self.units.utype[i]);
+                let armor = if pierce {
+                    stats.armor_pierce
+                } else {
+                    stats.armor_melee
+                };
+                let dmg = (raw_attack + bonus).saturating_sub(armor).max(1);
+                if self.units.hp[i] <= dmg {
+                    self.kill_unit(id);
+                } else {
+                    self.units.hp[i] -= dmg;
+                }
+            }
+            CombatTarget::Building(id) => {
+                if !self.buildings.slots.is_live(id) {
+                    return;
+                }
+                let b = id.index as usize;
+                let stats = self.data.building(self.buildings.btype[b]);
+                let armor = if pierce {
+                    stats.armor_pierce
+                } else {
+                    stats.armor_melee
+                };
+                let dmg = (raw_attack + bonus).saturating_sub(armor).max(1);
+                if self.buildings.hp[b] <= dmg {
+                    self.kill_building(id);
+                } else {
+                    self.buildings.hp[b] -= dmg;
+                }
+            }
+        }
+    }
+
+    fn kill_unit(&mut self, id: SlotId) {
+        let i = id.index as usize;
+        let pop = self.data.unit(self.units.utype[i]).pop;
+        self.players[usize::from(self.units.player[i])].pop_used -= pop;
+        self.units.slots.kill(id);
+    }
+
+    fn kill_building(&mut self, id: SlotId) {
+        let b = id.index as usize;
+        let stats = self.data.building(self.buildings.btype[b]);
+        let (fw, fh) = stats.footprint;
+        let anchor = self.buildings.anchor[b];
+        for dy in 0..fh {
+            for dx in 0..fw {
+                self.nav.set_blocked(anchor.x + dx, anchor.y + dy, false);
+            }
+        }
+        if self.buildings.complete[b] {
+            let p = usize::from(self.buildings.player[b]);
+            self.players[p].pop_cap = self.players[p].pop_cap.saturating_sub(stats.pop_provided);
+        }
+        self.buildings.slots.kill(id);
+    }
+
+    fn combat_tick(&mut self) {
+        let live: Vec<u32> = self.units.slots.iter_live().map(|id| id.index).collect();
+        for i in &live {
+            let i = *i as usize;
+            if self.units.cooldown[i] > 0 {
+                self.units.cooldown[i] -= 1;
+            }
+        }
+        let blive: Vec<u32> = self
+            .buildings
+            .slots
+            .iter_live()
+            .map(|id| id.index)
+            .collect();
+        for b in &blive {
+            let b = *b as usize;
+            if self.buildings.cooldown[b] > 0 {
+                self.buildings.cooldown[b] -= 1;
+            }
+        }
+
+        for i in &live {
+            let i = *i as usize;
+            if !self.units.slots.is_live(SlotId {
+                index: i as u32,
+                generation: self.units.slots.gen_of_row(i as u32),
+            }) {
+                continue;
+            }
+            let utype = self.units.utype[i];
+            let stats_attack = self.attack_of(i);
+            if stats_attack == 0 {
+                continue;
+            }
+            let Some(target) = self.units.combat_target[i] else {
+                if utype != UnitType::Villager
+                    && self.units.task[i] == Task::None
+                    && self.units.move_target[i].is_none()
+                {
+                    self.auto_acquire(i);
+                }
+                continue;
+            };
+            let Some((tpos, extra_reach)) = self.resolve_target(target) else {
+                self.units.combat_target[i] = None;
+                continue;
+            };
+            let ustats = self.data.unit(utype);
+            let range = i64::from(ustats.attack_range_raw) + i64::from(extra_reach);
+            let d = tpos - self.units.pos[i];
+            if i64::from(d.mag().to_bits()) <= range {
+                self.units.move_target[i] = None;
+                if self.units.cooldown[i] == 0 {
+                    self.units.cooldown[i] = ustats.attack_cooldown;
+                    let bonus = match target {
+                        CombatTarget::Unit(tid) => {
+                            let tclass = self
+                                .data
+                                .unit(self.units.utype[tid.index as usize])
+                                .armor_class;
+                            self.data.bonus_vs(utype, tclass)
+                        }
+                        CombatTarget::Building(_) => {
+                            self.data.bonus_vs(utype, sim_data::ArmorClass::Building)
+                        }
+                    };
+                    let pierce = self.data.unit(utype).attack_kind == sim_data::AttackKind::Pierce;
+                    self.deal_damage(target, stats_attack, bonus, pierce);
+                }
+            } else {
+                self.units.move_target[i] = Some(tpos);
+            }
+        }
+
+        for b in &blive {
+            let b = *b as usize;
+            let stats = self.data.building(self.buildings.btype[b]);
+            if stats.attack == 0
+                || !self.buildings.complete[b]
+                || self.buildings.cooldown[b] > 0
+                || !self.buildings.slots.is_live(SlotId {
+                    index: b as u32,
+                    generation: self.buildings.slots.gen_of_row(b as u32),
+                })
+            {
+                continue;
+            }
+            let center = building_center(self.buildings.anchor[b], stats.footprint);
+            let range = i64::from(stats.attack_range_raw);
+            let player = self.buildings.player[b];
+            let mut best: Option<(i64, SlotId)> = None;
+            for id in self.units.slots.iter_live() {
+                if self.units.player[id.index as usize] == player {
+                    continue;
+                }
+                let d = self.units.pos[id.index as usize] - center;
+                let sq = i64::from(d.x.to_bits()) * i64::from(d.x.to_bits())
+                    + i64::from(d.y.to_bits()) * i64::from(d.y.to_bits());
+                if sq <= range * range && best.is_none_or(|(bs, _)| sq < bs) {
+                    best = Some((sq, id));
+                }
+            }
+            if let Some((_, victim)) = best {
+                self.buildings.cooldown[b] = stats.attack_cooldown;
+                self.deal_damage(CombatTarget::Unit(victim), stats.attack, 0, true);
+            }
+        }
+
+        self.check_match_result();
+    }
+
+    fn auto_acquire(&mut self, i: usize) {
+        let my_player = self.units.player[i];
+        let los = i64::from(self.data.unit(self.units.utype[i]).los) << 16;
+        let pos = self.units.pos[i];
+        let mut best: Option<(i64, SlotId)> = None;
+        for id in self.units.slots.iter_live() {
+            if self.units.player[id.index as usize] == my_player {
+                continue;
+            }
+            let d = self.units.pos[id.index as usize] - pos;
+            let sq = i64::from(d.x.to_bits()) * i64::from(d.x.to_bits())
+                + i64::from(d.y.to_bits()) * i64::from(d.y.to_bits());
+            if sq <= los * los && best.is_none_or(|(bs, _)| sq < bs) {
+                best = Some((sq, id));
+            }
+        }
+        if let Some((_, enemy)) = best {
+            self.units.combat_target[i] = Some(CombatTarget::Unit(enemy));
+        }
+    }
+
+    fn check_match_result(&mut self) {
+        if self.result.is_some() {
+            return;
+        }
+        let mut defeated = [true; N_PLAYERS];
+        for id in self.buildings.slots.iter_live() {
+            defeated[usize::from(self.buildings.player[id.index as usize])] = false;
+        }
+        for id in self.units.slots.iter_live() {
+            if self.units.utype[id.index as usize] == UnitType::Villager {
+                defeated[usize::from(self.units.player[id.index as usize])] = false;
+            }
+        }
+        self.result = match (defeated[0], defeated[1]) {
+            (true, true) => Some(MatchResult::Draw),
+            (true, false) => Some(MatchResult::Winner(1)),
+            (false, true) => Some(MatchResult::Winner(0)),
+            (false, false) => None,
+        };
     }
 
     fn construction_tick(&mut self) {
@@ -689,6 +976,15 @@ impl Sim {
             });
             h.write_u16(self.units.carried[i]);
             h.write_u32(self.units.work_timer[i]);
+            let (ct_tag, ct_a, ct_b) = match self.units.combat_target[i] {
+                None => (0u8, 0u32, 0u32),
+                Some(CombatTarget::Unit(id)) => (1, id.index, id.generation),
+                Some(CombatTarget::Building(id)) => (2, id.index, id.generation),
+            };
+            h.write_u8(ct_tag);
+            h.write_u32(ct_a);
+            h.write_u32(ct_b);
+            h.write_u32(self.units.cooldown[i]);
         }
         h.write_u32(self.buildings.slots.live_count());
         for id in self.buildings.slots.iter_live() {
@@ -702,6 +998,7 @@ impl Sim {
             h.write_u32(self.buildings.hp[i]);
             h.write_u32(self.buildings.progress[i]);
             h.write_u8(u8::from(self.buildings.complete[i]));
+            h.write_u32(self.buildings.cooldown[i]);
             h.write_u8(self.buildings.queue[i].len() as u8);
             for (ut, remaining) in &self.buildings.queue[i] {
                 h.write_u8(ut.as_u8());
@@ -722,6 +1019,20 @@ impl Sim {
         }
         for r in &self.resources {
             h.write_u16(*r);
+        }
+        match self.result {
+            None => {
+                h.write_u8(0);
+                h.write_u8(0);
+            }
+            Some(MatchResult::Winner(p)) => {
+                h.write_u8(1);
+                h.write_u8(p);
+            }
+            Some(MatchResult::Draw) => {
+                h.write_u8(2);
+                h.write_u8(0);
+            }
         }
         h.finish()
     }
@@ -786,6 +1097,24 @@ impl Sim {
             .collect()
     }
 
+    pub fn result(&self) -> Option<MatchResult> {
+        self.result
+    }
+
+    pub fn unit_hp(&self, id: SlotId) -> Option<u32> {
+        self.units
+            .slots
+            .is_live(id)
+            .then(|| self.units.hp[id.index as usize])
+    }
+
+    pub fn building_hp(&self, id: SlotId) -> Option<u32> {
+        self.buildings
+            .slots
+            .is_live(id)
+            .then(|| self.buildings.hp[id.index as usize])
+    }
+
     pub fn nav_blocked(&self, x: u16, y: u16) -> bool {
         self.nav.is_blocked(i32::from(x), i32::from(y))
     }
@@ -834,6 +1163,7 @@ impl Sim {
                         self.units.move_target[i] = Some(t);
                         self.units.task[i] = Task::None;
                         self.units.work_timer[i] = 0;
+                        self.units.combat_target[i] = None;
                     }
                 }
             }
@@ -844,6 +1174,7 @@ impl Sim {
                         self.units.move_target[i] = None;
                         self.units.task[i] = Task::None;
                         self.units.work_timer[i] = 0;
+                        self.units.combat_target[i] = None;
                     }
                 }
             }
@@ -853,6 +1184,9 @@ impl Sim {
                 anchor,
             } => {
                 self.apply_build(cmd.player, units, *building, *anchor);
+            }
+            CommandKind::Attack { units, target } => {
+                self.apply_attack(cmd.player, units, *target);
             }
             CommandKind::Train { building, unit } => {
                 self.apply_train(cmd.player, *building, *unit);
@@ -1078,6 +1412,22 @@ impl Sim {
 
     pub(crate) fn test_set_complete(&mut self, row: usize, v: bool) {
         self.buildings.complete[row] = v;
+    }
+
+    pub(crate) fn test_spawn_unit(&mut self, utype: UnitType, player: u8, pos: Vec2Fx) -> SlotId {
+        self.spawn_unit(utype, player, pos)
+    }
+
+    pub(crate) fn test_set_cooldown(&mut self, row: usize, v: u32) {
+        self.units.cooldown[row] = v;
+    }
+
+    pub(crate) fn test_set_combat_target(&mut self, row: usize, v: Option<CombatTarget>) {
+        self.units.combat_target[row] = v;
+    }
+
+    pub(crate) fn test_set_result(&mut self, v: Option<MatchResult>) {
+        self.result = v;
     }
 
     pub(crate) fn test_set_rally(&mut self, row: usize, v: Option<Vec2Fx>) {
@@ -1745,6 +2095,197 @@ mod tests {
         let mut s = sim();
         s.test_set_complete(0, false);
         assert_ne!(s.state_hash(), base, "complete flag not hashed");
+    }
+
+    fn attack_cmd(player: u8, units: Vec<SlotId>, target: CombatTarget) -> PlayerCommand {
+        PlayerCommand {
+            player,
+            kind: CommandKind::Attack { units, target },
+        }
+    }
+
+    #[test]
+    fn militia_kills_an_adjacent_villager() {
+        let mut s = sim();
+        let spot = grass_anchor_near_tc(&s);
+        let militia = s.test_spawn_unit(UnitType::Militia, 0, tile_center(spot.x, spot.y));
+        let victim = s.test_spawn_unit(UnitType::Villager, 1, tile_center(spot.x + 1, spot.y));
+        s.tick(&[attack_cmd(0, vec![militia], CombatTarget::Unit(victim))]);
+        let hp0 = s.unit_hp(victim).unwrap();
+        for _ in 0..40 {
+            s.tick(&[]);
+        }
+        let hp1 = s.unit_hp(victim);
+        assert!(
+            hp1.is_none() || hp1.unwrap() < hp0,
+            "victim should take damage"
+        );
+        for _ in 0..400 {
+            s.tick(&[]);
+        }
+        assert!(s.unit_hp(victim).is_none(), "victim should die");
+        assert!(
+            !s.live_unit_ids(1).contains(&victim),
+            "dead unit leaves the roster"
+        );
+    }
+
+    #[test]
+    fn spearman_beats_cavalry_one_on_one() {
+        let mut s = sim();
+        let spot = grass_anchor_near_tc(&s);
+        let spear = s.test_spawn_unit(UnitType::Spearman, 0, tile_center(spot.x, spot.y));
+        let cav = s.test_spawn_unit(UnitType::Cavalry, 1, tile_center(spot.x + 1, spot.y));
+        s.tick(&[
+            attack_cmd(0, vec![spear], CombatTarget::Unit(cav)),
+            attack_cmd(1, vec![cav], CombatTarget::Unit(spear)),
+        ]);
+        for _ in 0..2000 {
+            s.tick(&[]);
+            if s.unit_hp(cav).is_none() || s.unit_hp(spear).is_none() {
+                break;
+            }
+        }
+        assert!(s.unit_hp(cav).is_none(), "cavalry should fall to the spear");
+        assert!(s.unit_hp(spear).is_some(), "spearman should survive");
+    }
+
+    #[test]
+    fn idle_military_auto_acquires_nearby_enemies() {
+        let mut s = sim();
+        let spot = grass_anchor_near_tc(&s);
+        let militia = s.test_spawn_unit(UnitType::Militia, 0, tile_center(spot.x, spot.y));
+        let intruder = s.test_spawn_unit(UnitType::Scout, 1, tile_center(spot.x + 2, spot.y));
+        let hp0 = s.unit_hp(intruder).unwrap();
+        for _ in 0..200 {
+            s.tick(&[]);
+            if s.unit_hp(intruder).is_none_or(|hp| hp < hp0) {
+                return;
+            }
+        }
+        let _ = militia;
+        panic!("idle militia never engaged the intruder");
+    }
+
+    #[test]
+    fn villagers_do_not_auto_acquire() {
+        let mut s = sim();
+        let tcs: Vec<TilePos> = s
+            .buildings_render()
+            .filter(|(_, b, _, _, _)| *b == BuildingType::TownCenter)
+            .map(|(_, _, _, a, _)| a)
+            .collect();
+        let far = (0..MAP_SIDE)
+            .flat_map(|y| (0..MAP_SIDE).map(move |x| (x, y)))
+            .find(|(x, y)| {
+                s.terrain().tile(*x, *y) == Tile::Grass
+                    && !s.nav_blocked(*x, *y)
+                    && tcs.iter().all(|tc| {
+                        let dx = i32::from(*x) - i32::from(tc.x);
+                        let dy = i32::from(*y) - i32::from(tc.y);
+                        dx * dx + dy * dy > 20 * 20
+                    })
+            })
+            .unwrap();
+        s.test_spawn_unit(UnitType::Villager, 0, tile_center(far.0, far.1));
+        let bystander = s.test_spawn_unit(UnitType::Villager, 1, tile_center(far.0 + 1, far.1));
+        let hp0 = s.unit_hp(bystander).unwrap();
+        for _ in 0..100 {
+            s.tick(&[]);
+        }
+        assert_eq!(s.unit_hp(bystander), Some(hp0), "civilians stay peaceful");
+    }
+
+    #[test]
+    fn destroying_a_building_unblocks_nav_and_drops_pop_cap() {
+        let mut s = sim();
+        let a = grass_anchor_near_tc(&s);
+        let v: Vec<SlotId> = s.live_unit_ids(0).into_iter().take(1).collect();
+        s.tick(&[build_cmd(0, v, BuildingType::House, (a.x, a.y))]);
+        let house = *s.live_building_ids(0).last().unwrap();
+        for _ in 0..3000 {
+            s.tick(&[]);
+            if s.building_complete(house) == Some(true) {
+                break;
+            }
+        }
+        let cap_with_house = s.player(0).pop_cap;
+        let raider = s.test_spawn_unit(UnitType::Ram, 1, tile_center(a.x + 3, a.y + 1));
+        s.tick(&[attack_cmd(1, vec![raider], CombatTarget::Building(house))]);
+        for _ in 0..4000 {
+            s.tick(&[]);
+            if s.building_hp(house).is_none() {
+                break;
+            }
+        }
+        assert!(
+            s.building_hp(house).is_none(),
+            "house should fall to the ram"
+        );
+        assert!(!s.nav_blocked(a.x, a.y), "rubble must unblock nav");
+        assert_eq!(s.player(0).pop_cap, cap_with_house - 5);
+    }
+
+    #[test]
+    fn eliminating_villagers_and_buildings_wins_the_match() {
+        let mut s = sim();
+        assert_eq!(s.result(), None);
+        let enemy_units = s.live_unit_ids(1);
+        for id in &enemy_units {
+            s.test_set_unit_hp(id.index as usize, 1);
+        }
+        let enemy_buildings = s.live_building_ids(1);
+        for id in &enemy_buildings {
+            s.test_set_building_hp(id.index as usize, 1);
+        }
+        let spot = s
+            .buildings_render()
+            .find(|(_, b, pl, _, _)| *b == BuildingType::TownCenter && *pl == 1)
+            .map(|(_, _, _, a, _)| a)
+            .unwrap();
+        let mut cmds = Vec::new();
+        let mut raiders = Vec::new();
+        for (k, id) in enemy_units.iter().enumerate() {
+            let m = s.test_spawn_unit(UnitType::Militia, 0, s.unit_pos(*id).unwrap());
+            raiders.push(m);
+            cmds.push(attack_cmd(0, vec![m], CombatTarget::Unit(*id)));
+            let _ = k;
+        }
+        for id in &enemy_buildings {
+            let m = s.test_spawn_unit(UnitType::Militia, 0, tile_center(spot.x, spot.y + 4));
+            cmds.push(attack_cmd(0, vec![m], CombatTarget::Building(*id)));
+        }
+        s.tick(&cmds);
+        for _ in 0..2000 {
+            s.tick(&[]);
+            if s.result().is_some() {
+                break;
+            }
+        }
+        assert_eq!(s.result(), Some(MatchResult::Winner(0)));
+    }
+
+    #[test]
+    fn hash_is_sensitive_to_combat_fields() {
+        let base = sim().state_hash();
+
+        let mut s = sim();
+        s.test_set_cooldown(0, 9);
+        assert_ne!(s.state_hash(), base, "cooldown not hashed");
+
+        let mut s = sim();
+        s.test_set_combat_target(
+            0,
+            Some(CombatTarget::Unit(SlotId {
+                index: 4,
+                generation: 0,
+            })),
+        );
+        assert_ne!(s.state_hash(), base, "combat target not hashed");
+
+        let mut s = sim();
+        s.test_set_result(Some(MatchResult::Winner(1)));
+        assert_ne!(s.state_hash(), base, "match result not hashed");
     }
 
     #[test]

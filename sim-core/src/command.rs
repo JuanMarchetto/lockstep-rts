@@ -31,6 +31,16 @@ pub enum CommandKind {
         building: sim_data::BuildingType,
         anchor: (u16, u16),
     },
+    Attack {
+        units: Vec<SlotId>,
+        target: CombatTarget,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CombatTarget {
+    Unit(SlotId),
+    Building(SlotId),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

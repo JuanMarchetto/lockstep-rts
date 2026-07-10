@@ -1,4 +1,4 @@
-use crate::command::{CommandKind, PlayerCommand};
+use crate::command::{CombatTarget, CommandKind, PlayerCommand};
 use crate::fx::{Fx, Vec2Fx};
 use crate::sim::{SIM_VERSION, Sim, SimConfig, data_hash};
 use crate::store::SlotId;
@@ -105,6 +105,17 @@ impl Replay {
                     out.extend_from_slice(&anchor.0.to_le_bytes());
                     out.extend_from_slice(&anchor.1.to_le_bytes());
                 }
+                CommandKind::Attack { units, target } => {
+                    out.push(7);
+                    put_ids(&mut out, units);
+                    let (tag, id) = match target {
+                        CombatTarget::Unit(id) => (0u8, id),
+                        CombatTarget::Building(id) => (1u8, id),
+                    };
+                    out.push(tag);
+                    out.extend_from_slice(&id.index.to_le_bytes());
+                    out.extend_from_slice(&id.generation.to_le_bytes());
+                }
             }
         }
         out
@@ -176,6 +187,14 @@ impl Replay {
                         .get(usize::from(c.u8()?))
                         .ok_or(ReplayError::Limits)?,
                     anchor: (c.u16()?, c.u16()?),
+                },
+                7 => CommandKind::Attack {
+                    units: c.ids()?,
+                    target: match c.u8()? {
+                        0 => CombatTarget::Unit(c.slot_id()?),
+                        1 => CombatTarget::Building(c.slot_id()?),
+                        _ => return Err(ReplayError::Limits),
+                    },
                 },
                 _ => return Err(ReplayError::Limits),
             };
@@ -447,7 +466,7 @@ mod prop_tests {
             proptest::num::i32::ANY,
             proptest::num::i32::ANY,
             proptest::num::u8::ANY,
-            0u8..7,
+            0u8..8,
         )
             .prop_map(|(ids, tx, ty, player, variant)| PlayerCommand {
                 player,
@@ -482,11 +501,25 @@ mod prop_tests {
                         },
                         target: Vec2Fx::new(Fx::from_bits(tx), Fx::from_bits(ty)),
                     },
-                    _ => CommandKind::Build {
+                    6 => CommandKind::Build {
                         units: ids,
                         building: sim_data::BUILDING_TYPES
                             [usize::from(player) % sim_data::N_BUILDING_TYPES],
                         anchor: (tx as u16, ty as u16),
+                    },
+                    _ => CommandKind::Attack {
+                        units: ids,
+                        target: if player % 2 == 0 {
+                            CombatTarget::Unit(SlotId {
+                                index: tx as u32,
+                                generation: ty as u32,
+                            })
+                        } else {
+                            CombatTarget::Building(SlotId {
+                                index: tx as u32,
+                                generation: ty as u32,
+                            })
+                        },
                     },
                 },
             });
