@@ -290,7 +290,11 @@ mod tests {
         // A 1x1 blocked goal touches open ground, so it radiates from the goal
         // itself: its passable neighbours are one step out, not zero-cost sources
         // (only a fully enclosed goal seeds its rim — see the 3x3 test).
-        assert_eq!(f.cost_at(1, 2), COST_STRAIGHT, "the goal's own edge is one step out");
+        assert_eq!(
+            f.cost_at(1, 2),
+            COST_STRAIGHT,
+            "the goal's own edge is one step out"
+        );
         assert_eq!(f.cost_at(0, 2), 2 * COST_STRAIGHT, "two steps out");
         let flow = flow_from(&f, &nav);
         assert_eq!(
@@ -305,7 +309,8 @@ mod tests {
         // A 3x3 blocked footprint (like a town center). Its center tile's eight
         // neighbors are all blocked, so integrating from the center must still
         // pull the outside world toward the building's passable rim.
-        let nav = NavGrid::from_blocked_fn(16, 16, |x, y| (5..=7).contains(&x) && (5..=7).contains(&y));
+        let nav =
+            NavGrid::from_blocked_fn(16, 16, |x, y| (5..=7).contains(&x) && (5..=7).contains(&y));
         let f = integrate(&nav, (6, 6)); // center of the footprint
         let flow = flow_from(&f, &nav);
         // A unit standing well outside the building must have a downhill step.
@@ -324,7 +329,8 @@ mod tests {
         // gatherable side of. Seeding the whole region's rim (the earlier bug)
         // would make the NORTH rim a zero-cost source too, wedging a unit that
         // approached from the north. The goal's own edge must stay cheaper.
-        let nav = NavGrid::from_blocked_fn(12, 12, |x, y| (3..=8).contains(&x) && (5..=6).contains(&y));
+        let nav =
+            NavGrid::from_blocked_fn(12, 12, |x, y| (3..=8).contains(&x) && (5..=6).contains(&y));
         let f = integrate(&nav, (5, 6));
         let south_neighbour = f.cost_at(5, 7); // the goal's own open edge
         let north_rim = f.cost_at(5, 4); // reachable only by going around

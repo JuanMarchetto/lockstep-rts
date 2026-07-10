@@ -14,7 +14,9 @@ fn main() {
     let seeds: Vec<u64> = if args.len() > 1 {
         args[1..].iter().filter_map(|s| s.parse().ok()).collect()
     } else {
-        vec![20260709, 1, 2, 3, 7, 42, 100, 777, 2026, 12345, 55555, 99, 8, 13, 314]
+        vec![
+            20260709, 1, 2, 3, 7, 42, 100, 777, 2026, 12345, 55555, 99, 8, 13, 314,
+        ]
     };
 
     let center = i32::from(MAP_SIDE) / 2;

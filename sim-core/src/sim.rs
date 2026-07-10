@@ -1607,7 +1607,6 @@ impl Sim {
             .then(|| self.units.pos[id.index as usize])
     }
 
-
     pub fn units_render(&self) -> impl Iterator<Item = (SlotId, UnitType, u8, Vec2Fx)> + '_ {
         self.units
             .slots
