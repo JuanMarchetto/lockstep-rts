@@ -35,4 +35,10 @@
         drop_off: [Food], trains: [],
         attack: 0, attack_range_raw: 0, attack_cooldown: 0, los: 3,
     ),
+    Farm: (
+        cost_wood: 60, build_time: 400, hp: 80, footprint: (2, 2), pop_provided: 0,
+        armor_melee: 0, armor_pierce: 0, age: 1,
+        drop_off: [], trains: [],
+        attack: 0, attack_range_raw: 0, attack_cooldown: 0, los: 1,
+    ),
 }

@@ -5,6 +5,7 @@
     start_scouts: 1,
     pop_ceiling: 75,
     age2_cost_food: 500,
+    farm_food: 175,
     age2_research_time: 1200,
     gather_ticks_per_unit: 8,
     carry_capacity: 10,

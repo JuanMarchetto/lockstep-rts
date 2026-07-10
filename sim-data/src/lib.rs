@@ -10,7 +10,7 @@ pub const BUILDINGS_RON: &str = include_str!("../data/buildings.ron");
 pub const GAME_RON: &str = include_str!("../data/game.ron");
 
 pub const N_UNIT_TYPES: usize = 7;
-pub const N_BUILDING_TYPES: usize = 6;
+pub const N_BUILDING_TYPES: usize = 7;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize)]
 pub enum UnitType {
@@ -47,6 +47,7 @@ pub enum BuildingType {
     ArcheryRange,
     Tower,
     Mill,
+    Farm,
 }
 
 pub const BUILDING_TYPES: [BuildingType; N_BUILDING_TYPES] = [
@@ -56,6 +57,7 @@ pub const BUILDING_TYPES: [BuildingType; N_BUILDING_TYPES] = [
     BuildingType::ArcheryRange,
     BuildingType::Tower,
     BuildingType::Mill,
+    BuildingType::Farm,
 ];
 
 impl BuildingType {
@@ -135,6 +137,7 @@ pub struct GameRules {
     pub start_scouts: u32,
     pub pop_ceiling: u32,
     pub age2_cost_food: u32,
+    pub farm_food: u32,
     pub age2_research_time: u32,
     pub gather_ticks_per_unit: u32,
     pub carry_capacity: u32,

@@ -202,6 +202,12 @@ fn building_glyph(bt: BuildingType, px: Vec2, size: Vec2, z: f32) {
                 dark,
             );
         }
+        BuildingType::Farm => {
+            for k in 0..3 {
+                let y = px.y + size.y * (0.28 + 0.22 * k as f32);
+                draw_line(px.x + 3.0 * z, y, px.x + size.x - 3.0 * z, y, 1.5 * z, dark);
+            }
+        }
         BuildingType::Mill => {
             let r = size.x * 0.42;
             // Turning sails: the one animation in the scene, and it says
@@ -722,6 +728,7 @@ fn panel_buttons(sim: &Sim, data: &GameData, me: u8, ui: &Ui) -> Vec<PanelButton
                 (BuildingType::Mill, 'E'),
                 (BuildingType::ArcheryRange, 'R'),
                 (BuildingType::Tower, 'T'),
+                (BuildingType::Farm, 'F'),
             ];
             for (bt, key) in builds {
                 let st = data.building(bt);
@@ -1135,6 +1142,7 @@ async fn main() {
                 (KeyCode::E, BuildingType::Mill),
                 (KeyCode::R, BuildingType::ArcheryRange),
                 (KeyCode::T, BuildingType::Tower),
+                (KeyCode::F, BuildingType::Farm),
             ] {
                 if is_key_pressed(key) {
                     ui.build_mode = Some(bt);
@@ -1280,7 +1288,20 @@ async fn main() {
         }
         if is_mouse_button_pressed(MouseButton::Right) && in_world {
             ui.attack_move_mode = false;
-            if let Some(b) = ui.selected_building {
+            let own_site = own_building_at(&sim, &data, me, w)
+                .filter(|b| sim.building_complete(*b) == Some(false));
+            if let Some(site) = own_site
+                && !selected_villagers(&sim, &ui).is_empty()
+            {
+                // Villagers sent at an unfinished building resume the work.
+                ui.pending.push(PlayerCommand {
+                    player: me,
+                    kind: CommandKind::Repair {
+                        units: selected_villagers(&sim, &ui),
+                        building: site,
+                    },
+                });
+            } else if let Some(b) = ui.selected_building {
                 ui.pending.push(PlayerCommand {
                     player: me,
                     kind: CommandKind::SetRally {
@@ -1643,7 +1664,7 @@ async fn main() {
         let help = if ui.selected_building.is_some() {
             "Q/W/E/R train   A age up   right-click rally"
         } else if !selected_villagers(&sim, &ui).is_empty() {
-            "right-click move/gather   Q house W barracks E mill R range T tower   S stop"
+            "right-click move/gather/resume build   Q house W barracks E mill R range T tower F farm"
         } else if !ui.selection.is_empty() {
             "right-click move/attack   A attack-move   S stop   ctrl+1-4 group"
         } else {

@@ -11,7 +11,7 @@ use crate::store::{SlotId, Slots};
 use crate::terrain::{MAP_SIDE, TerrainGrid, Tile, TilePos};
 
 pub const TICK_RATE: u32 = 20;
-pub const SIM_VERSION: u16 = 9;
+pub const SIM_VERSION: u16 = 10;
 pub const N_PLAYERS: usize = 2;
 
 const ARRIVE_RAW: i32 = 1 << 14;
@@ -426,7 +426,13 @@ impl Sim {
                                 self.units.move_target[i] = Some(tile_center(next.0, next.1));
                             }
                             None => {
-                                self.units.task[i] = Task::None;
+                                // A worker holding goods banks them before
+                                // idling; a partial load is still a load.
+                                if self.units.carried[i] > 0 {
+                                    self.units.task[i] = Task::DropOff { resume: tile };
+                                } else {
+                                    self.units.task[i] = Task::None;
+                                }
                                 self.units.move_target[i] = None;
                             }
                         }
@@ -664,6 +670,10 @@ impl Sim {
         if self.buildings.complete[b] {
             let p = usize::from(self.buildings.player[b]);
             self.players[p].pop_cap = self.players[p].pop_cap.saturating_sub(stats.pop_provided);
+        }
+        if self.buildings.btype[b] == BuildingType::Farm {
+            let idx = usize::from(anchor.y) * usize::from(MAP_SIDE) + usize::from(anchor.x);
+            self.resources[idx] = 0;
         }
         self.buildings.slots.kill(id);
     }
@@ -1024,6 +1034,12 @@ impl Sim {
                 self.buildings.complete[b] = true;
                 self.buildings.hp[b] = stats.hp;
                 self.players[usize::from(self.buildings.player[b])].pop_cap += stats.pop_provided;
+                if self.buildings.btype[b] == BuildingType::Farm {
+                    let a = self.buildings.anchor[b];
+                    let idx = usize::from(a.y) * usize::from(MAP_SIDE) + usize::from(a.x);
+                    self.resources[idx] =
+                        u16::try_from(self.data.rules.farm_food).expect("farm_food fits u16");
+                }
             }
         }
     }
@@ -1099,8 +1115,22 @@ impl Sim {
         self.units.carried_kind[i] = kind;
         self.units.carried[i] += 1;
         self.resources[idx] -= 1;
-        if self.resources[idx] == 0 && self.terrain.tile(tile.0, tile.1) == Tile::Forest {
-            self.nav.set_blocked(tile.0, tile.1, false);
+        if self.resources[idx] == 0 {
+            if self.terrain.tile(tile.0, tile.1) == Tile::Forest {
+                self.nav.set_blocked(tile.0, tile.1, false);
+            }
+            let farm = self.buildings.slots.iter_live().find(|id| {
+                let b = id.index as usize;
+                self.buildings.btype[b] == BuildingType::Farm
+                    && self.buildings.anchor[b]
+                        == TilePos {
+                            x: tile.0,
+                            y: tile.1,
+                        }
+            });
+            if let Some(id) = farm {
+                self.kill_building(id);
+            }
         }
     }
 
@@ -2656,6 +2686,76 @@ mod tests {
         let mut s = sim();
         s.test_set_result(Some(MatchResult::Winner(1)));
         assert_ne!(s.state_hash(), base, "match result not hashed");
+    }
+
+    fn completed_farm(s: &mut Sim) -> (SlotId, TilePos) {
+        let a = grass_anchor_near_tc(s);
+        let builders: Vec<SlotId> = s.live_unit_ids(0).into_iter().take(2).collect();
+        s.tick(&[build_cmd(0, builders, BuildingType::Farm, (a.x, a.y))]);
+        let farm = *s.live_building_ids(0).last().unwrap();
+        for _ in 0..3000 {
+            s.tick(&[]);
+            if s.building_complete(farm) == Some(true) {
+                return (farm, a);
+            }
+        }
+        panic!("farm never completed");
+    }
+
+    #[test]
+    fn a_completed_farm_seeds_food_on_its_anchor() {
+        let mut s = sim();
+        let (_, a) = completed_farm(&mut s);
+        assert_eq!(
+            s.resource_at(a.x, a.y),
+            GameData::load().rules.farm_food as u16,
+            "completion must seed the farm's food"
+        );
+    }
+
+    #[test]
+    fn a_harvested_out_farm_collapses_and_unblocks_nav() {
+        let mut s = sim();
+        let (farm, a) = completed_farm(&mut s);
+        let food0 = s.player(0).food;
+        let vills = s.live_unit_ids(0);
+        s.tick(&[gather_cmd(0, vills, (a.x, a.y))]);
+        for _ in 0..20_000 {
+            s.tick(&[]);
+            if s.building_hp(farm).is_none() {
+                break;
+            }
+        }
+        assert!(
+            s.building_hp(farm).is_none(),
+            "an exhausted farm must collapse"
+        );
+        for _ in 0..400 {
+            s.tick(&[]);
+        }
+        assert_eq!(s.resource_at(a.x, a.y), 0);
+        assert!(!s.nav_blocked(a.x, a.y), "the plot must clear");
+        let gained = s.player(0).food.saturating_sub(food0);
+        assert!(
+            gained >= u32::from(GameData::load().rules.farm_food as u16) - 10,
+            "the farm's food must reach the stockpile, gained {gained}"
+        );
+    }
+
+    #[test]
+    fn a_destroyed_farm_leaves_no_resource_behind() {
+        let mut s = sim();
+        let (farm, a) = completed_farm(&mut s);
+        let ram = s.test_spawn_unit(UnitType::Ram, 1, tile_center(a.x.saturating_sub(2), a.y));
+        s.tick(&[attack_cmd(1, vec![ram], CombatTarget::Building(farm))]);
+        for _ in 0..4000 {
+            s.tick(&[]);
+            if s.building_hp(farm).is_none() {
+                break;
+            }
+        }
+        assert!(s.building_hp(farm).is_none(), "ram must raze the farm");
+        assert_eq!(s.resource_at(a.x, a.y), 0, "no orphaned food on bare grass");
     }
 
     fn attack_move_cmd(player: u8, units: Vec<SlotId>, target: Vec2Fx) -> PlayerCommand {

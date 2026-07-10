@@ -452,6 +452,33 @@ impl Bot {
             }
         }
 
+        // No known food left anywhere reachable: plant a farm by the town
+        // center. Food income becomes wood-limited instead of finite.
+        let farm_cost = self.data.building(BuildingType::Farm).cost_wood;
+        let farm_pending = sim.buildings_render().any(|(id, b, pl, _, _)| {
+            b == BuildingType::Farm && pl == me && sim.building_complete(id) == Some(false)
+        });
+        if t >= 3000
+            && self
+                .nearest_resource(sim, tc_anchor, Tile::Berries)
+                .is_none()
+            && !farm_pending
+            && ps.wood >= farm_cost + house_cost
+            && let (Some(builder), Some(anchor)) = (
+                free_builder(sim, &villagers),
+                self.find_placement(sim, tc_anchor, (2, 2)),
+            )
+        {
+            cmds.push(PlayerCommand {
+                player: me,
+                kind: CommandKind::Build {
+                    units: vec![builder],
+                    building: BuildingType::Farm,
+                    anchor,
+                },
+            });
+        }
+
         let barracks = sim
             .buildings_render()
             .find(|(_, b, pl, _, _)| *b == BuildingType::Barracks && *pl == me)
@@ -641,10 +668,9 @@ impl Bot {
                         continue;
                     }
                     let (x, y) = (x as u16, y as u16);
-                    if sim.terrain().tile(x, y) == kind
-                        && sim.resource_at(x, y) > 0
-                        && sim.is_explored(self.player, x, y)
-                    {
+                    let t = sim.terrain().tile(x, y);
+                    let matches = t == kind || (kind == Tile::Berries && t == Tile::Grass);
+                    if matches && sim.resource_at(x, y) > 0 && sim.is_explored(self.player, x, y) {
                         return Some((x, y));
                     }
                 }
