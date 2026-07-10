@@ -2,7 +2,7 @@
 #![deny(clippy::float_arithmetic)]
 
 use sim_core::command::{CombatTarget, CommandKind, PlayerCommand};
-use sim_core::sim::{Sim, Task, tile_center};
+use sim_core::sim::{Sim, Task, tile_center, tile_of};
 use sim_core::store::SlotId;
 use sim_core::terrain::{MAP_SIDE, Tile, TilePos};
 use sim_data::{BuildingType, GameData, UnitType};
@@ -12,6 +12,11 @@ const WAVE_PERIOD: u32 = 1500;
 const WAVE_SIZE: usize = 6;
 const MAX_VILLAGERS: usize = 16;
 const FOOD_RESERVE: u32 = 60;
+/// A visible enemy this close to the town center (Chebyshev tiles) is a
+/// raid: defense preempts patrols and waves.
+const DEFEND_RADIUS: u16 = 14;
+/// Villagers this close to the intruder run for the town center.
+const PANIC_RADIUS: u16 = 7;
 
 /// Scripted build-order bot. Reads the sim through its public view and only
 /// targets what its player has explored; emits the same commands a human
@@ -22,6 +27,7 @@ pub struct Bot {
     next_wave: u32,
     scout_leg: usize,
     explore_leg: usize,
+    recall_until: u32,
 }
 
 impl Bot {
@@ -32,6 +38,7 @@ impl Bot {
             next_wave: WAVE_PERIOD,
             scout_leg: 0,
             explore_leg: 0,
+            recall_until: 0,
         }
     }
 
@@ -56,15 +63,19 @@ impl Bot {
         };
 
         let mut villagers = Vec::new();
+        let mut villager_tiles = Vec::new();
         let mut military = Vec::new();
+        let mut hurt_scouts = Vec::new();
         let mut food_gatherers = 0u32;
         let mut wood_gatherers = 0u32;
-        for (id, ut, pl, _) in sim.units_render() {
+        let scout_hp = self.data.unit(UnitType::Scout).hp;
+        for (id, ut, pl, pos) in sim.units_render() {
             if pl != me {
                 continue;
             }
             if ut == UnitType::Villager {
                 villagers.push(id);
+                villager_tiles.push((id, tile_of(pos)));
                 if let Some(Task::Gather { tile }) = sim.unit_task(id) {
                     match sim.terrain().tile(tile.0, tile.1) {
                         Tile::Forest => wood_gatherers += 1,
@@ -73,13 +84,170 @@ impl Bot {
                 }
             } else {
                 military.push(id);
+                if ut == UnitType::Scout && sim.unit_hp(id).is_some_and(|hp| hp * 2 < scout_hp) {
+                    hurt_scouts.push((id, tile_of(pos)));
+                }
             }
+        }
+
+        // Defense first: a visible intruder near home pulls threatened
+        // villagers to the town center and sends the home guard at it.
+        // Raids do not wait for patrol schedules — but an army already
+        // marching on the enemy does not turn around for one harasser.
+        let mut intruder: Option<(u16, SlotId, (u16, u16))> = None;
+        let mut intruders = 0usize;
+        for (id, _, pl, pos) in sim.units_render() {
+            if pl == me {
+                continue;
+            }
+            let (tx, ty) = tile_of(pos);
+            if !sim.is_visible(me, tx, ty) {
+                continue;
+            }
+            let d = tx.abs_diff(tc_anchor.x).max(ty.abs_diff(tc_anchor.y));
+            if d <= DEFEND_RADIUS {
+                intruders += 1;
+                if intruder.is_none_or(|(bd, ..)| d < bd) {
+                    intruder = Some((d, id, (tx, ty)));
+                }
+            }
+        }
+        // A real push postpones our own offensive; a lone scout does not.
+        let defending = intruders >= 3;
+        if let Some((_, threat, threat_tile)) = intruder {
+            let guard: Vec<SlotId> = military
+                .iter()
+                .copied()
+                .filter(|id| {
+                    sim.unit_pos(*id).is_some_and(|pos| {
+                        let (tx, ty) = tile_of(pos);
+                        tx.abs_diff(tc_anchor.x).max(ty.abs_diff(tc_anchor.y)) <= DEFEND_RADIUS * 2
+                    })
+                })
+                .collect();
+            let panicked: Vec<SlotId> = villager_tiles
+                .iter()
+                .filter(|(_, (tx, ty))| {
+                    tx.abs_diff(threat_tile.0).max(ty.abs_diff(threat_tile.1)) <= PANIC_RADIUS
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            if !guard.is_empty() {
+                cmds.push(PlayerCommand {
+                    player: me,
+                    kind: CommandKind::Attack {
+                        units: guard,
+                        target: CombatTarget::Unit(threat),
+                    },
+                });
+                if !panicked.is_empty() {
+                    let (hx, hy) = Self::near_walkable(sim, tc_anchor.x + 1, tc_anchor.y + 4);
+                    cmds.push(PlayerCommand {
+                        player: me,
+                        kind: CommandKind::Move {
+                            units: panicked,
+                            target: tile_center(hx, hy),
+                        },
+                    });
+                }
+            } else if !panicked.is_empty() {
+                // No soldiers home: threatened villagers mob the raider
+                // instead of dying one by one while running.
+                self.recall_until = t + 200;
+                cmds.push(PlayerCommand {
+                    player: me,
+                    kind: CommandKind::Attack {
+                        units: panicked,
+                        target: CombatTarget::Unit(threat),
+                    },
+                });
+            }
+        } else if t < self.recall_until {
+            // The raid is over: mobbed villagers must not chase a faster
+            // scout across the map.
+            let chasers: Vec<SlotId> = villagers
+                .iter()
+                .copied()
+                .filter(|id| {
+                    sim.unit_task(*id) == Some(Task::None) && sim.unit_is_idle(*id) == Some(false)
+                })
+                .collect();
+            if !chasers.is_empty() {
+                let (hx, hy) = Self::near_walkable(sim, tc_anchor.x + 1, tc_anchor.y + 4);
+                cmds.push(PlayerCommand {
+                    player: me,
+                    kind: CommandKind::Move {
+                        units: chasers,
+                        target: tile_center(hx, hy),
+                    },
+                });
+            }
+        }
+
+        // Regroup strays: a soldier that is neither idle, tasked,
+        // attack-moving nor near a visible enemy is wedged against an
+        // obstacle chasing something it can never reach. Re-dispatch it.
+        let visible_enemy_tiles: Vec<(u16, u16)> = sim
+            .units_render()
+            .filter(|(_, _, pl, pos)| {
+                let (tx, ty) = tile_of(*pos);
+                *pl != me && sim.is_visible(me, tx, ty)
+            })
+            .map(|(_, _, _, pos)| tile_of(pos))
+            .collect();
+        let strays: Vec<SlotId> = military
+            .iter()
+            .copied()
+            .filter(|id| {
+                sim.unit_task(*id) == Some(Task::None)
+                    && sim.unit_is_idle(*id) == Some(false)
+                    && sim.unit_attack_moving(*id) == Some(false)
+                    && sim.unit_pos(*id).is_some_and(|pos| {
+                        let (ux, uy) = tile_of(pos);
+                        visible_enemy_tiles
+                            .iter()
+                            .all(|(ex, ey)| ux.abs_diff(*ex).max(uy.abs_diff(*ey)) > 6)
+                    })
+            })
+            .collect();
+        if !strays.is_empty() {
+            let kind = self.hunt_target(sim, strays.clone()).unwrap_or_else(|| {
+                let (wx, wy) = Self::near_walkable(
+                    sim,
+                    MAP_SIDE - 1 - tc_anchor.x,
+                    MAP_SIDE - 1 - tc_anchor.y,
+                );
+                CommandKind::AttackMove {
+                    units: strays.clone(),
+                    target: tile_center(wx, wy),
+                }
+            });
+            cmds.push(PlayerCommand { player: me, kind });
+        }
+
+        // A scraped scout stops sightseeing: limping home beats dying
+        // parked in the enemy base.
+        for (id, (sx, sy)) in &hurt_scouts {
+            if sx.abs_diff(tc_anchor.x).max(sy.abs_diff(tc_anchor.y)) <= 10 {
+                continue;
+            }
+            let (hx, hy) = Self::near_walkable(sim, tc_anchor.x + 1, tc_anchor.y + 4);
+            cmds.push(PlayerCommand {
+                player: me,
+                kind: CommandKind::Move {
+                    units: vec![*id],
+                    target: tile_center(hx, hy),
+                },
+            });
         }
 
         // Idle scouts patrol toward the mirrored base and map quadrants so the
         // economy has explored resources to work with.
         for id in &military {
-            if sim.unit_is_idle(*id) != Some(true) {
+            if intruder.is_some()
+                || hurt_scouts.iter().any(|(hid, _)| hid == id)
+                || sim.unit_is_idle(*id) != Some(true)
+            {
                 continue;
             }
             let waypoints = [
@@ -89,6 +257,7 @@ impl Bot {
                 (MAP_SIDE - 1 - tc_anchor.x, tc_anchor.y),
             ];
             let (wx, wy) = waypoints[self.scout_leg % waypoints.len()];
+            let (wx, wy) = Self::near_walkable(sim, wx, wy);
             self.scout_leg += 1;
             cmds.push(PlayerCommand {
                 player: me,
@@ -177,11 +346,12 @@ impl Bot {
                     self.explore_leg += 1;
                     let wx = (i32::from(tc_anchor.x) + dx).clamp(1, i32::from(MAP_SIDE) - 2);
                     let wy = (i32::from(tc_anchor.y) + dy).clamp(1, i32::from(MAP_SIDE) - 2);
+                    let (wx, wy) = Self::near_walkable(sim, wx as u16, wy as u16);
                     cmds.push(PlayerCommand {
                         player: me,
                         kind: CommandKind::Move {
                             units: vec![*id],
-                            target: tile_center(wx as u16, wy as u16),
+                            target: tile_center(wx, wy),
                         },
                     });
                 }
@@ -288,8 +458,15 @@ impl Bot {
             } else {
                 UnitType::Militia
             };
+            // A mature economy banks food for age II instead of bleeding it
+            // into militia: rams are the only way matches actually end.
+            let saving_for_age2 =
+                ps.age == 1 && villagers.len() >= 12 && military.len() >= WAVE_SIZE;
             let stats = self.data.unit(unit);
-            if ps.food >= stats.cost_food + FOOD_RESERVE && ps.wood >= stats.cost_wood {
+            if !(saving_for_age2 && stats.cost_food > 0)
+                && ps.food >= stats.cost_food + FOOD_RESERVE
+                && ps.wood >= stats.cost_wood
+            {
                 cmds.push(PlayerCommand {
                     player: me,
                     kind: CommandKind::Train { building: b, unit },
@@ -307,7 +484,7 @@ impl Bot {
             });
         }
 
-        if t >= self.next_wave && military.len() >= WAVE_SIZE {
+        if !defending && t >= self.next_wave && military.len() >= WAVE_SIZE {
             self.next_wave = t + WAVE_PERIOD;
             let kind = self.hunt_target(sim, military.clone()).unwrap_or_else(|| {
                 CommandKind::AttackMove {
@@ -340,6 +517,7 @@ impl Bot {
             (MAP_SIDE / 2, MAP_SIDE / 2),
         ];
         let (wx, wy) = corners[self.scout_leg % corners.len()];
+        let (wx, wy) = Self::near_walkable(sim, wx, wy);
         self.scout_leg += 1;
         vec![PlayerCommand {
             player: me,
@@ -375,6 +553,30 @@ impl Bot {
             }
         }
         None
+    }
+
+    /// Movement targets must be standable: a blocked goal (a building
+    /// anchor, a forest tile) leaves units rim-hugging forever, never idle,
+    /// never re-tasked — and never auto-acquiring.
+    fn near_walkable(sim: &Sim, tx: u16, ty: u16) -> (u16, u16) {
+        for r in 0i32..8 {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs().max(dy.abs()) != r {
+                        continue;
+                    }
+                    let x = i32::from(tx) + dx;
+                    let y = i32::from(ty) + dy;
+                    if x < 0 || y < 0 || x >= i32::from(MAP_SIDE) || y >= i32::from(MAP_SIDE) {
+                        continue;
+                    }
+                    if !sim.nav_blocked(x as u16, y as u16) {
+                        return (x as u16, y as u16);
+                    }
+                }
+            }
+        }
+        (tx, ty)
     }
 
     fn nearest_resource(&self, sim: &Sim, home: TilePos, kind: Tile) -> Option<(u16, u16)> {

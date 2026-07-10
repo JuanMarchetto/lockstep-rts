@@ -32,8 +32,8 @@ fn record(seed: &str, ticks: &str, out: &PathBuf) {
 fn record_is_deterministic_and_matches_committed_golden() {
     let a = tmp("det-a.lsr");
     let b = tmp("det-b.lsr");
-    record_args("20260709", "28000", &a, true);
-    record_args("20260709", "28000", &b, true);
+    record_args("20260709", "34000", &a, true);
+    record_args("20260709", "34000", &b, true);
     let bytes_a = fs::read(&a).unwrap();
     assert_eq!(
         bytes_a,

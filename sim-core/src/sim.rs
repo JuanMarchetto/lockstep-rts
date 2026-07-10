@@ -1414,6 +1414,13 @@ impl Sim {
         })
     }
 
+    pub fn unit_attack_moving(&self, id: SlotId) -> Option<bool> {
+        self.units
+            .slots
+            .is_live(id)
+            .then(|| self.units.attack_move[id.index as usize].is_some())
+    }
+
     pub fn unit_pos(&self, id: SlotId) -> Option<Vec2Fx> {
         self.units
             .slots

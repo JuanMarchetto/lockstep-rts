@@ -743,6 +743,30 @@ fn panel_info(sim: &Sim, data: &GameData, ui: &Ui) -> (String, String, String) {
     }
 }
 
+/// An explicit seed makes a map reproducible: --seed N natively, ?seed=N in
+/// the browser. Without one, solo games and hosted matches roll a fresh map.
+fn seed_config() -> Option<u64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        args.iter()
+            .position(|a| a == "--seed")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse().ok())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        net::location_search()
+            .trim_start_matches('?')
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("seed=").and_then(|v| v.parse().ok()))
+    }
+}
+
+fn entropy_seed() -> u64 {
+    (miniquad::date::now() * 1000.0) as u64
+}
+
 fn room_config() -> Option<(String, String)> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -832,7 +856,7 @@ async fn join_lobby(
     if me == 0 {
         // Seed entropy lives outside the deterministic boundary: the host
         // draws it once and the wire carries it to the guest.
-        let seed = (get_time() * 1e9) as u64 ^ 0x9E37_79B9_7F4A_7C15;
+        let seed = seed_config().unwrap_or_else(entropy_seed);
         session.start_local(seed);
     }
     loop {
@@ -876,7 +900,11 @@ async fn main() {
             ),
             Err(msg) => error_screen(msg).await,
         },
-        None => (0, 20_260_709, Opponent::Bot(Box::new(Bot::new(1)))),
+        None => (
+            0,
+            seed_config().unwrap_or_else(entropy_seed),
+            Opponent::Bot(Box::new(Bot::new(1))),
+        ),
     };
     let mut sim = Sim::new(SimConfig { seed });
     let mut terrain_tex = terrain_texture(&sim);
@@ -1402,7 +1430,12 @@ async fn main() {
         };
         draw_text(help, MINIMAP_PX + 16.0, view_h + 50.0, 18.0, GRAY);
         draw_text(
-            format!("tick {}   hash {:016x}", sim.tick_count(), sim.state_hash()),
+            format!(
+                "seed {}   tick {}   hash {:016x}",
+                seed,
+                sim.tick_count(),
+                sim.state_hash()
+            ),
             MINIMAP_PX + 16.0,
             view_h + 74.0,
             16.0,
