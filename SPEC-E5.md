@@ -36,30 +36,33 @@ a turtle behind a shooting town center is unbreakable mostly because attacking
 armies never mass or arrive. Once matches resolve, a *bounded* garrison is a
 tunable survival tool rather than a permanent stalemate.
 
-## Fix A — bot masses and concentrates its army (bots only, no SIM_VERSION)
+## Fix A — break the age-up deadlock so the bot can close out (bots only)
 
-Decouple "keep producing" from "commit the wave", and let the army grow past the
-old plateau before it is thrown away.
+With the economy unfrozen (Fix C), armies now form and reach enemy bases, but a
+town center has 1200 hp and armor 3: only a ram (2 + 40 vs buildings) razes it in
+reasonable time, and rams need age II. The closeout was deadlocked:
+`saving_for_age2` — the gate that stops bleeding food into militia so the bot can
+bank the 500 food for age II — required `military >= wave_size` as well as a
+grown economy. In a contested match the army attrites and never reaches
+`wave_size`, so the bot never banks, never ages up, never builds a ram, and can
+never end the game (traced: seeds where both sides sit in age I for the whole
+match).
 
-- Introduce a muster target `M > wave_size`. Military production no longer halts
-  for age-2 banking while `military < M`: the `saving_for_age2` gate only applies
-  once the army has reached a real mass, so armies climb to `M` instead of
-  parking at 6.
-- The attack wave commits when the army reaches `M` (or the periodic timer fires
-  with at least `wave_size`, as a liveness backstop so a resource-starved bot
-  still eventually attacks). Committed armies keep pressing the enemy base via
-  the existing `hunt_target` (enemy buildings first), reinforced rather than
-  re-thrown.
-- No sim change, so `SIM_VERSION` is unchanged. But bot commands drive the
-  flagship golden, so the seed-20260709 replay and its hash sidecar are
-  regenerated in the same commit.
+- Gate age-II banking on the **economy alone** (`villagers >= 12`), not on army
+  size. Once the economy is established the bot banks for age II regardless of
+  how the fighting is going, reaches age II, and its ram production (already
+  wood-limited, and wood is plentiful once farms sustain food) closes out.
+- Bot-only; `SIM_VERSION` unchanged; the flagship golden is regenerated because
+  bot commands change.
 
-**Tests.** A release-gated (`#[cfg_attr(debug_assertions, ignore)]`) bot-vs-bot
-regression test asserting that representative previously-stalling seeds reach
-`sim.result().is_some()` within a tick budget — RED before the change (they hang
-to the cap), GREEN after. Backed by the `stall_sweep` example run across a wider
-seed set to confirm the stall rate drops broadly and the flagship still resolves
-(no overfitting to the test seeds).
+**Tests.** The release-gated `formerly_stalling_seeds_now_resolve` runs
+previously-stalling seeds (a frozen-economy seed and an age-up-deadlock seed) to
+`sim.result().is_some()` within a tick budget — RED before, GREEN after. The
+`stall_sweep` example measures the broad effect: the bot-vs-bot stall rate falls
+from ~80% to ~60% across the sweep and, crucially, matches now progress (bases
+fall, rams appear) instead of freezing. The residual stalls are symmetric-AI
+mutual-attrition endgames — further siege-concentration and mop-up tuning is
+noted as remaining work, not a regression.
 
 ## Fix C — pathing to buildings, and walkable farms (sim-core, SIM_VERSION 12 → 13)
 

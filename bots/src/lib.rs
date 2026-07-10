@@ -533,11 +533,13 @@ impl Bot {
                 UnitType::Militia
             };
             // A mature economy banks food for age II instead of bleeding it
-            // into militia: rams are the only way matches actually end.
-            let saving_for_age2 = self.profile.banks_for_age2
-                && ps.age == 1
-                && villagers.len() >= 12
-                && military.len() >= self.profile.wave_size;
+            // into militia: rams are the only way matches actually end. Gate
+            // this on the economy alone, NOT on army size — in a contested game
+            // the army attrites and never reaches wave_size, and a bot that
+            // waits for a full army to bank never ages up, never builds rams,
+            // and can never close out. That deadlock is the residual stall.
+            let saving_for_age2 =
+                self.profile.banks_for_age2 && ps.age == 1 && villagers.len() >= 12;
             let stats = self.data.unit(unit);
             if !(saving_for_age2 && stats.cost_food > 0)
                 && ps.food >= stats.cost_food + FOOD_RESERVE
