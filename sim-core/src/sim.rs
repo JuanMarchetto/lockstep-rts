@@ -1,7 +1,7 @@
 use pathing::cache::FlowCache;
 use pathing::nav::NavGrid;
 use pathing::steer::{TileBuckets, separation};
-use sim_data::{BuildingType, GameData, UnitType};
+use sim_data::{BuildingType, GameData, ResourceKind, UnitType};
 
 use crate::command::{CommandKind, PlayerCommand};
 use crate::fx::{Fx, Vec2Fx};
@@ -11,7 +11,7 @@ use crate::store::{SlotId, Slots};
 use crate::terrain::{MAP_SIDE, TerrainGrid, Tile, TilePos};
 
 pub const TICK_RATE: u32 = 20;
-pub const SIM_VERSION: u16 = 2;
+pub const SIM_VERSION: u16 = 3;
 pub const N_PLAYERS: usize = 2;
 
 const ARRIVE_RAW: i32 = 1 << 14;
@@ -19,6 +19,8 @@ const SEPARATION_RADIUS_RAW: i32 = 1 << 15;
 const FOREST_YIELD: u16 = 75;
 const BERRY_YIELD: u16 = 100;
 const FLOW_CACHE_CAPACITY: usize = 64;
+const GATHER_RANGE_RAW: i32 = 78_643;
+const RETARGET_RADIUS: i32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SimConfig {
@@ -34,6 +36,18 @@ pub struct PlayerState {
     pub pop_cap: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Task {
+    #[default]
+    None,
+    Gather {
+        tile: (u16, u16),
+    },
+    DropOff {
+        resume: (u16, u16),
+    },
+}
+
 #[derive(Default)]
 pub struct Units {
     pub slots: Slots,
@@ -42,6 +56,10 @@ pub struct Units {
     pub pos: Vec<Vec2Fx>,
     pub hp: Vec<u32>,
     pub move_target: Vec<Option<Vec2Fx>>,
+    pub task: Vec<Task>,
+    pub carried_kind: Vec<ResourceKind>,
+    pub carried: Vec<u16>,
+    pub work_timer: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -98,6 +116,13 @@ pub fn tile_center(x: u16, y: u16) -> Vec2Fx {
     Vec2Fx::new(
         Fx::from_bits(((u32::from(x) << 16) | 0x8000) as i32),
         Fx::from_bits(((u32::from(y) << 16) | 0x8000) as i32),
+    )
+}
+
+fn building_center(anchor: TilePos, footprint: (u16, u16)) -> Vec2Fx {
+    Vec2Fx::new(
+        Fx::from_bits(((u32::from(anchor.x) << 16) + ((u32::from(footprint.0) << 16) / 2)) as i32),
+        Fx::from_bits(((u32::from(anchor.y) << 16) + ((u32::from(footprint.1) << 16) / 2)) as i32),
     )
 }
 
@@ -195,12 +220,20 @@ impl Sim {
             self.units.pos[i] = pos;
             self.units.hp[i] = hp;
             self.units.move_target[i] = None;
+            self.units.task[i] = Task::None;
+            self.units.carried_kind[i] = ResourceKind::Food;
+            self.units.carried[i] = 0;
+            self.units.work_timer[i] = 0;
         } else {
             self.units.utype.push(utype);
             self.units.player.push(player);
             self.units.pos.push(pos);
             self.units.hp.push(hp);
             self.units.move_target.push(None);
+            self.units.task.push(Task::None);
+            self.units.carried_kind.push(ResourceKind::Food);
+            self.units.carried.push(0);
+            self.units.work_timer.push(0);
         }
         id
     }
@@ -236,8 +269,151 @@ impl Sim {
         for cmd in commands {
             self.apply(cmd);
         }
+        self.economy_tick();
         self.move_units();
         self.tick_count += 1;
+    }
+
+    fn economy_tick(&mut self) {
+        let carry_cap = self.data.rules.carry_capacity as u16;
+        let gather_ticks = self.data.rules.gather_ticks_per_unit;
+        let live: Vec<u32> = self.units.slots.iter_live().map(|id| id.index).collect();
+        for i in live {
+            let i = i as usize;
+            match self.units.task[i] {
+                Task::None => {}
+                Task::Gather { tile } => {
+                    if self.units.carried[i] >= carry_cap {
+                        self.units.task[i] = Task::DropOff { resume: tile };
+                        self.units.move_target[i] = None;
+                        continue;
+                    }
+                    if self.resource_at(tile.0, tile.1) == 0 {
+                        match self.find_nearby_resource(tile) {
+                            Some(next) => {
+                                self.units.task[i] = Task::Gather { tile: next };
+                                self.units.move_target[i] = Some(tile_center(next.0, next.1));
+                            }
+                            None => {
+                                self.units.task[i] = Task::None;
+                                self.units.move_target[i] = None;
+                            }
+                        }
+                        continue;
+                    }
+                    let d = tile_center(tile.0, tile.1) - self.units.pos[i];
+                    if d.mag().to_bits() <= GATHER_RANGE_RAW {
+                        self.units.move_target[i] = None;
+                        self.units.work_timer[i] += 1;
+                        if self.units.work_timer[i] >= gather_ticks {
+                            self.units.work_timer[i] = 0;
+                            self.take_resource(i, tile);
+                        }
+                    } else if self.units.move_target[i].is_none() {
+                        self.units.move_target[i] = Some(tile_center(tile.0, tile.1));
+                    }
+                }
+                Task::DropOff { resume } => {
+                    let player = self.units.player[i];
+                    let kind = self.units.carried_kind[i];
+                    match self.nearest_dropoff(player, kind, self.units.pos[i]) {
+                        Some((center, reach_raw)) => {
+                            let d = center - self.units.pos[i];
+                            if d.mag().to_bits() <= reach_raw {
+                                let amount = u32::from(self.units.carried[i]);
+                                let p = usize::from(player);
+                                match kind {
+                                    ResourceKind::Food => self.players[p].food += amount,
+                                    ResourceKind::Wood => self.players[p].wood += amount,
+                                }
+                                self.units.carried[i] = 0;
+                                self.units.task[i] = Task::Gather { tile: resume };
+                                self.units.move_target[i] = Some(tile_center(resume.0, resume.1));
+                            } else if self.units.move_target[i].is_none() {
+                                self.units.move_target[i] = Some(center);
+                            }
+                        }
+                        None => {
+                            self.units.task[i] = Task::None;
+                            self.units.move_target[i] = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn take_resource(&mut self, i: usize, tile: (u16, u16)) {
+        let idx = usize::from(tile.1) * usize::from(MAP_SIDE) + usize::from(tile.0);
+        let kind = match self.terrain.tile(tile.0, tile.1) {
+            Tile::Forest => ResourceKind::Wood,
+            _ => ResourceKind::Food,
+        };
+        if self.units.carried[i] > 0 && self.units.carried_kind[i] != kind {
+            self.units.carried[i] = 0;
+        }
+        self.units.carried_kind[i] = kind;
+        self.units.carried[i] += 1;
+        self.resources[idx] -= 1;
+        if self.resources[idx] == 0 && self.terrain.tile(tile.0, tile.1) == Tile::Forest {
+            self.nav.set_blocked(tile.0, tile.1, false);
+        }
+    }
+
+    fn find_nearby_resource(&self, tile: (u16, u16)) -> Option<(u16, u16)> {
+        let want = self.terrain.tile(tile.0, tile.1);
+        for r in 1..=RETARGET_RADIUS {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs().max(dy.abs()) != r {
+                        continue;
+                    }
+                    let x = i32::from(tile.0) + dx;
+                    let y = i32::from(tile.1) + dy;
+                    if x < 0 || y < 0 || x >= i32::from(MAP_SIDE) || y >= i32::from(MAP_SIDE) {
+                        continue;
+                    }
+                    let (x, y) = (x as u16, y as u16);
+                    if self.terrain.tile(x, y) == want && self.resource_at(x, y) > 0 {
+                        return Some((x, y));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn nearest_dropoff(
+        &self,
+        player: u8,
+        kind: ResourceKind,
+        pos: Vec2Fx,
+    ) -> Option<(Vec2Fx, i32)> {
+        let mut best: Option<(i64, u32)> = None;
+        for id in self.buildings.slots.iter_live() {
+            let b = id.index as usize;
+            if self.buildings.player[b] != player {
+                continue;
+            }
+            let stats = self.data.building(self.buildings.btype[b]);
+            if !stats.drop_off.contains(&kind) {
+                continue;
+            }
+            let center = building_center(self.buildings.anchor[b], stats.footprint);
+            let d = center - pos;
+            let (dx, dy) = (i64::from(d.x.to_bits()), i64::from(d.y.to_bits()));
+            let sq = dx * dx + dy * dy;
+            if best.is_none_or(|(bs, _)| sq < bs) {
+                best = Some((sq, id.index));
+            }
+        }
+        best.map(|(_, row)| {
+            let b = row as usize;
+            let stats = self.data.building(self.buildings.btype[b]);
+            let center = building_center(self.buildings.anchor[b], stats.footprint);
+            let reach = (i32::from(stats.footprint.0.max(stats.footprint.1)) << 16) / 2 + 65536;
+            (center, reach)
+        })
     }
 
     pub fn state_hash(&self) -> u64 {
@@ -278,6 +454,20 @@ impl Sim {
                     h.write_i32(0);
                 }
             }
+            let (task_tag, task_tile) = match self.units.task[i] {
+                Task::None => (0u8, (0u16, 0u16)),
+                Task::Gather { tile } => (1, tile),
+                Task::DropOff { resume } => (2, resume),
+            };
+            h.write_u8(task_tag);
+            h.write_u16(task_tile.0);
+            h.write_u16(task_tile.1);
+            h.write_u8(match self.units.carried_kind[i] {
+                ResourceKind::Food => 0,
+                ResourceKind::Wood => 1,
+            });
+            h.write_u16(self.units.carried[i]);
+            h.write_u32(self.units.work_timer[i]);
         }
         h.write_u32(self.buildings.slots.live_count());
         for id in self.buildings.slots.iter_live() {
@@ -320,6 +510,24 @@ impl Sim {
             .collect()
     }
 
+    pub fn unit_carried(&self, id: SlotId) -> Option<(ResourceKind, u16)> {
+        self.units.slots.is_live(id).then(|| {
+            let i = id.index as usize;
+            (self.units.carried_kind[i], self.units.carried[i])
+        })
+    }
+
+    pub fn unit_task(&self, id: SlotId) -> Option<Task> {
+        self.units
+            .slots
+            .is_live(id)
+            .then(|| self.units.task[id.index as usize])
+    }
+
+    pub fn nav_blocked(&self, x: u16, y: u16) -> bool {
+        self.nav.is_blocked(i32::from(x), i32::from(y))
+    }
+
     pub fn unit_pos(&self, id: SlotId) -> Option<Vec2Fx> {
         self.units
             .slots
@@ -360,14 +568,36 @@ impl Sim {
                 let t = clamp_to_map(*target);
                 for id in units {
                     if self.owns_unit(cmd.player, *id) {
-                        self.units.move_target[id.index as usize] = Some(t);
+                        let i = id.index as usize;
+                        self.units.move_target[i] = Some(t);
+                        self.units.task[i] = Task::None;
+                        self.units.work_timer[i] = 0;
                     }
                 }
             }
             CommandKind::Stop { units } => {
                 for id in units {
                     if self.owns_unit(cmd.player, *id) {
-                        self.units.move_target[id.index as usize] = None;
+                        let i = id.index as usize;
+                        self.units.move_target[i] = None;
+                        self.units.task[i] = Task::None;
+                        self.units.work_timer[i] = 0;
+                    }
+                }
+            }
+            CommandKind::Gather { units, tile } => {
+                let (tx, ty) = *tile;
+                if tx >= MAP_SIDE || ty >= MAP_SIDE || self.resource_at(tx, ty) == 0 {
+                    return;
+                }
+                for id in units {
+                    if self.owns_unit(cmd.player, *id)
+                        && self.units.utype[id.index as usize] == UnitType::Villager
+                    {
+                        let i = id.index as usize;
+                        self.units.task[i] = Task::Gather { tile: (tx, ty) };
+                        self.units.move_target[i] = Some(tile_center(tx, ty));
+                        self.units.work_timer[i] = 0;
                     }
                 }
             }
@@ -487,6 +717,19 @@ impl Sim {
 
     pub(crate) fn test_advance_rng(&mut self) {
         self.rng.next_u32();
+    }
+
+    pub(crate) fn test_set_task(&mut self, row: usize, t: Task) {
+        self.units.task[row] = t;
+    }
+
+    pub(crate) fn test_set_carried(&mut self, row: usize, kind: ResourceKind, amount: u16) {
+        self.units.carried_kind[row] = kind;
+        self.units.carried[row] = amount;
+    }
+
+    pub(crate) fn test_set_work_timer(&mut self, row: usize, v: u32) {
+        self.units.work_timer[row] = v;
     }
 }
 
@@ -650,6 +893,142 @@ mod tests {
         );
     }
 
+    fn nearest_tile_of(s: &Sim, want: Tile, near: Vec2Fx) -> (u16, u16) {
+        let mut best = None;
+        let mut best_d = i64::MAX;
+        for y in 0..MAP_SIDE {
+            for x in 0..MAP_SIDE {
+                if s.terrain().tile(x, y) != want {
+                    continue;
+                }
+                let d = tile_center(x, y) - near;
+                let (dx, dy) = (i64::from(d.x.to_bits()), i64::from(d.y.to_bits()));
+                let sq = dx * dx + dy * dy;
+                if sq < best_d {
+                    best_d = sq;
+                    best = Some((x, y));
+                }
+            }
+        }
+        best.expect("map generation guarantees the tile kind exists")
+    }
+
+    fn gather_cmd(player: u8, units: Vec<SlotId>, tile: (u16, u16)) -> PlayerCommand {
+        PlayerCommand {
+            player,
+            kind: CommandKind::Gather { units, tile },
+        }
+    }
+
+    #[test]
+    fn villagers_gather_berries_into_food_stockpile() {
+        let mut s = sim();
+        let start_food = s.player(0).food;
+        let villagers = s.live_unit_ids(0);
+        let home = s.unit_pos(villagers[0]).unwrap();
+        let berry = nearest_tile_of(&s, Tile::Berries, home);
+        s.tick(&[gather_cmd(0, villagers[..3].to_vec(), berry)]);
+        for _ in 0..4000 {
+            s.tick(&[]);
+        }
+        let rules = &GameData::load().rules;
+        assert!(
+            s.player(0).food >= start_food + rules.carry_capacity,
+            "at least one full trip deposited: {} -> {}",
+            start_food,
+            s.player(0).food
+        );
+    }
+
+    #[test]
+    fn villagers_gather_wood_from_forest() {
+        let mut s = sim();
+        let start_wood = s.player(0).wood;
+        let villagers = s.live_unit_ids(0);
+        let home = s.unit_pos(villagers[0]).unwrap();
+        let forest = nearest_tile_of(&s, Tile::Forest, home);
+        s.tick(&[gather_cmd(0, villagers[..3].to_vec(), forest)]);
+        for _ in 0..4000 {
+            s.tick(&[]);
+        }
+        assert!(
+            s.player(0).wood > start_wood,
+            "wood should grow: {} -> {}",
+            start_wood,
+            s.player(0).wood
+        );
+    }
+
+    #[test]
+    fn gather_on_bare_grass_is_a_noop() {
+        let mut a = sim();
+        let mut b = sim();
+        let villagers = a.live_unit_ids(0);
+        let home = a.unit_pos(villagers[0]).unwrap();
+        let (gx, gy) = tile_of(home);
+        assert_eq!(a.terrain().tile(gx, gy), Tile::Grass);
+        a.tick(&[gather_cmd(0, villagers, (gx, gy))]);
+        b.tick(&[]);
+        assert_eq!(a.state_hash(), b.state_hash());
+    }
+
+    #[test]
+    fn scouts_ignore_gather_commands() {
+        let mut a = sim();
+        let mut b = sim();
+        let scout = *a.live_unit_ids(0).last().unwrap();
+        let home = a.unit_pos(scout).unwrap();
+        let berry = nearest_tile_of(&a, Tile::Berries, home);
+        a.tick(&[gather_cmd(0, vec![scout], berry)]);
+        b.tick(&[]);
+        assert_eq!(a.state_hash(), b.state_hash());
+    }
+
+    #[test]
+    fn depleted_forest_tile_unblocks_nav() {
+        let mut s = sim();
+        let villagers = s.live_unit_ids(0);
+        let home = s.unit_pos(villagers[0]).unwrap();
+        let forest = nearest_tile_of(&s, Tile::Forest, home);
+        s.test_set_resource(forest.0, forest.1, 1);
+        s.test_set_unit_pos(0, tile_center(forest.0, forest.1.wrapping_sub(1)));
+        assert!(s.nav_blocked(forest.0, forest.1));
+        s.tick(&[gather_cmd(0, vec![villagers[0]], forest)]);
+        for _ in 0..200 {
+            s.tick(&[]);
+        }
+        assert_eq!(s.resource_at(forest.0, forest.1), 0, "tile should deplete");
+        assert!(
+            !s.nav_blocked(forest.0, forest.1),
+            "depleted forest must unblock"
+        );
+    }
+
+    #[test]
+    fn hash_is_sensitive_to_economy_fields() {
+        let base = sim().state_hash();
+
+        let mut s = sim();
+        s.test_set_task(0, Task::Gather { tile: (9, 9) });
+        assert_ne!(s.state_hash(), base, "task not hashed");
+
+        let mut s = sim();
+        s.test_set_task(0, Task::DropOff { resume: (9, 9) });
+        assert_ne!(s.state_hash(), base, "task variant not hashed");
+
+        let mut s = sim();
+        s.test_set_carried(0, sim_data::ResourceKind::Wood, 0);
+        assert_ne!(s.state_hash(), base, "carried kind not hashed");
+
+        let mut s = sim();
+        s.test_set_carried(0, sim_data::ResourceKind::Food, 5);
+        assert_ne!(s.state_hash(), base, "carried amount not hashed");
+
+        let mut s = sim();
+        s.test_set_work_timer(0, 3);
+        assert_ne!(s.state_hash(), base, "work timer not hashed");
+    }
+
     #[test]
     fn stop_clears_the_move_target() {
         let mut s = sim();
@@ -711,6 +1090,65 @@ mod prop_tests {
                     prop_assert!(pos.y >= Fx::ZERO && pos.y < Fx::from_num(i32::from(MAP_SIDE)));
                 }
             }
+        }
+
+        #[test]
+        fn resources_are_conserved(seed in proptest::num::u64::ANY) {
+            let mut s = Sim::new(SimConfig { seed });
+            let resources_sum = |s: &Sim| -> u64 {
+                let mut total = 0u64;
+                for y in 0..MAP_SIDE {
+                    for x in 0..MAP_SIDE {
+                        total += u64::from(s.resource_at(x, y));
+                    }
+                }
+                total
+            };
+            let stock_sum = |s: &Sim| -> u64 {
+                (0..N_PLAYERS as u8)
+                    .map(|p| u64::from(s.player(p).food) + u64::from(s.player(p).wood))
+                    .sum()
+            };
+            let carried_sum = |s: &Sim| -> u64 {
+                (0..N_PLAYERS as u8)
+                    .flat_map(|p| s.live_unit_ids(p))
+                    .map(|id| u64::from(s.unit_carried(id).unwrap().1))
+                    .sum()
+            };
+            let r0 = resources_sum(&s);
+            let s0 = stock_sum(&s);
+            let mut batch = Vec::new();
+            for p in 0..N_PLAYERS as u8 {
+                let villagers: Vec<SlotId> = s.live_unit_ids(p).into_iter().take(3).collect();
+                let home = s.unit_pos(villagers[0]).unwrap();
+                let mut best = (0u16, 0u16);
+                let mut best_d = i64::MAX;
+                for y in 0..MAP_SIDE {
+                    for x in 0..MAP_SIDE {
+                        if s.resource_at(x, y) == 0 {
+                            continue;
+                        }
+                        let d = tile_center(x, y) - home;
+                        let sq = i64::from(d.x.to_bits()) * i64::from(d.x.to_bits())
+                            + i64::from(d.y.to_bits()) * i64::from(d.y.to_bits());
+                        if sq < best_d {
+                            best_d = sq;
+                            best = (x, y);
+                        }
+                    }
+                }
+                batch.push(PlayerCommand {
+                    player: p,
+                    kind: CommandKind::Gather { units: villagers, tile: best },
+                });
+            }
+            s.tick(&batch);
+            for _ in 0..500 {
+                s.tick(&[]);
+            }
+            let mined = r0 - resources_sum(&s);
+            let gained = stock_sum(&s) - s0;
+            prop_assert_eq!(mined, gained + carried_sum(&s), "resources leaked or duplicated");
         }
 
         #[test]

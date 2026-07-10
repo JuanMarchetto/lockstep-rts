@@ -25,7 +25,7 @@ fn golden_replay_hashes_match_tick_by_tick() {
         .iter()
         .filter_map(|(_, c)| match &c.kind {
             CommandKind::Move { target, .. } => Some((target.x.to_bits(), target.y.to_bits())),
-            CommandKind::Stop { .. } => None,
+            _ => None,
         })
         .collect();
     targets.sort_unstable();

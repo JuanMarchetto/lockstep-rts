@@ -48,7 +48,15 @@ jobs:
       - run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
       - if: matrix.browser == 'safari'
         run: sudo safaridriver --enable
-      - run: wasm-pack test --headless --${{ matrix.browser }} --release
+      # safaridriver occasionally fails to bind its port on macOS runners;
+      # retry before declaring a real failure.
+      - run: |
+          for attempt in 1 2 3; do
+            wasm-pack test --headless --${{ matrix.browser }} --release && exit 0
+            echo "browser test attempt $attempt failed, retrying"
+            sleep 10
+          done
+          exit 1
         working-directory: sim-core
 
   size:

@@ -69,6 +69,12 @@ impl Replay {
                     out.push(1);
                     put_ids(&mut out, units);
                 }
+                CommandKind::Gather { units, tile } => {
+                    out.push(2);
+                    put_ids(&mut out, units);
+                    out.extend_from_slice(&tile.0.to_le_bytes());
+                    out.extend_from_slice(&tile.1.to_le_bytes());
+                }
             }
         }
         out
@@ -116,6 +122,10 @@ impl Replay {
                     target: Vec2Fx::new(Fx::from_bits(c.i32()?), Fx::from_bits(c.i32()?)),
                 },
                 1 => CommandKind::Stop { units: c.ids()? },
+                2 => CommandKind::Gather {
+                    units: c.ids()?,
+                    tile: (c.u16()?, c.u16()?),
+                },
                 _ => return Err(ReplayError::Limits),
             };
             records.push((tick, PlayerCommand { player, kind }));
@@ -237,6 +247,16 @@ mod tests {
                         player: 0,
                         kind: CommandKind::Stop {
                             units: vec![sid(2, 0)],
+                        },
+                    },
+                ),
+                (
+                    9,
+                    PlayerCommand {
+                        player: 1,
+                        kind: CommandKind::Gather {
+                            units: vec![sid(4, 2)],
+                            tile: (100, 27),
                         },
                     },
                 ),
@@ -369,17 +389,20 @@ mod prop_tests {
             proptest::num::i32::ANY,
             proptest::num::i32::ANY,
             proptest::num::u8::ANY,
-            proptest::bool::ANY,
+            0u8..3,
         )
-            .prop_map(|(ids, tx, ty, player, is_move)| PlayerCommand {
+            .prop_map(|(ids, tx, ty, player, variant)| PlayerCommand {
                 player,
-                kind: if is_move {
-                    CommandKind::Move {
+                kind: match variant {
+                    0 => CommandKind::Move {
                         units: ids,
                         target: Vec2Fx::new(Fx::from_bits(tx), Fx::from_bits(ty)),
-                    }
-                } else {
-                    CommandKind::Stop { units: ids }
+                    },
+                    1 => CommandKind::Stop { units: ids },
+                    _ => CommandKind::Gather {
+                        units: ids,
+                        tile: (tx as u16, ty as u16),
+                    },
                 },
             });
         (
