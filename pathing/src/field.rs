@@ -82,15 +82,66 @@ pub fn integrate(nav: &NavGrid, goal: (u16, u16)) -> IntegrationField {
         h,
         cost: Vec::new(),
     };
-    // A blocked goal (e.g. attacking a building) is still seeded: the field
-    // pulls units to its passable rim, where melee reach takes over.
-
     const WINDOW: usize = 4;
     let mut buckets: [Vec<u32>; WINDOW] = Default::default();
     let goal_idx = usize::from(goal.1) * usize::from(w) + usize::from(goal.0);
     cost[goal_idx] = 0;
-    buckets[0].push(goal_idx as u32);
-    let mut pending: usize = 1;
+    let mut pending: usize = 0;
+
+    // Seed the zero-cost sources.
+    //
+    // A passable goal, or a blocked goal that TOUCHES open ground (a resource
+    // tile on the edge of a forest, a small footprint's edge), is seeded as a
+    // single source: the field radiates to that goal's OWN passable neighbours,
+    // routing around obstacles to this specific tile — the behaviour gathering
+    // relies on (a villager must reach GATHER_RANGE of the *target* tile, not
+    // just any nearby edge).
+    //
+    // Only a FULLY ENCLOSED blocked goal — the centre of any >=3x3 building,
+    // whose every neighbour is blocked — needs its connected blocked region
+    // flooded and its passable rim seeded, otherwise it integrates to an empty
+    // field and drop-off, build, garrison and base assaults silently wedge.
+    let blocked = nav.is_blocked(i32::from(goal.0), i32::from(goal.1));
+    let touches_open = blocked
+        && OFFSETS
+            .iter()
+            .any(|(ox, oy)| !nav.is_blocked(i32::from(goal.0) + ox, i32::from(goal.1) + oy));
+    if !blocked || touches_open {
+        buckets[0].push(goal_idx as u32);
+        pending = 1;
+    } else {
+        const MAX_REGION: usize = 512;
+        let mut region_seen = vec![false; n];
+        region_seen[goal_idx] = true;
+        let mut frontier = vec![goal_idx as u32];
+        let mut head = 0usize;
+        let mut visited = 0usize;
+        while head < frontier.len() && visited < MAX_REGION {
+            let ci = frontier[head] as usize;
+            head += 1;
+            visited += 1;
+            let cx = (ci % usize::from(w)) as i32;
+            let cy = (ci / usize::from(w)) as i32;
+            for (ox, oy) in OFFSETS {
+                let nx = cx + ox;
+                let ny = cy + oy;
+                if nx < 0 || ny < 0 || nx >= i32::from(w) || ny >= i32::from(h) {
+                    continue;
+                }
+                let ni = ny as usize * usize::from(w) + nx as usize;
+                if nav.is_blocked(nx, ny) {
+                    if !region_seen[ni] {
+                        region_seen[ni] = true;
+                        frontier.push(ni as u32);
+                    }
+                } else if cost[ni] != 0 {
+                    cost[ni] = 0;
+                    buckets[0].push(ni as u32);
+                    pending += 1;
+                }
+            }
+        }
+    }
     let mut current: u32 = 0;
 
     while pending > 0 {
@@ -231,13 +282,68 @@ mod tests {
 
     #[test]
     fn blocked_goal_still_pulls_its_rim() {
-        let nav = NavGrid::from_blocked_fn(3, 3, |x, y| x == 1 && y == 1);
-        let f = integrate(&nav, (1, 1));
-        assert_eq!(f.cost_at(1, 1), 0);
-        assert_eq!(f.cost_at(0, 1), COST_STRAIGHT, "rim is reachable");
+        // Blocked goal at the centre of a 5x5 so there are genuine outer tiles
+        // beyond the rim.
+        let nav = NavGrid::from_blocked_fn(5, 5, |x, y| x == 2 && y == 2);
+        let f = integrate(&nav, (2, 2));
+        assert_eq!(f.cost_at(2, 2), 0);
+        // A 1x1 blocked goal touches open ground, so it radiates from the goal
+        // itself: its passable neighbours are one step out, not zero-cost sources
+        // (only a fully enclosed goal seeds its rim — see the 3x3 test).
+        assert_eq!(
+            f.cost_at(1, 2),
+            COST_STRAIGHT,
+            "the goal's own edge is one step out"
+        );
+        assert_eq!(f.cost_at(0, 2), 2 * COST_STRAIGHT, "two steps out");
         let flow = flow_from(&f, &nav);
-        let d = flow.dir_index_at(0, 0);
-        assert_ne!(d, NO_DIR, "outer tiles flow toward the rim");
+        assert_eq!(
+            OFFSETS[usize::from(flow.dir_index_at(0, 2))],
+            (1, 0),
+            "outer tiles flow toward the goal"
+        );
+    }
+
+    #[test]
+    fn flow_reaches_a_3x3_building_from_outside() {
+        // A 3x3 blocked footprint (like a town center). Its center tile's eight
+        // neighbors are all blocked, so integrating from the center must still
+        // pull the outside world toward the building's passable rim.
+        let nav =
+            NavGrid::from_blocked_fn(16, 16, |x, y| (5..=7).contains(&x) && (5..=7).contains(&y));
+        let f = integrate(&nav, (6, 6)); // center of the footprint
+        let flow = flow_from(&f, &nav);
+        // A unit standing well outside the building must have a downhill step.
+        assert_ne!(
+            flow.dir_index_at(2, 6),
+            NO_DIR,
+            "outside tile has no route to the building: flow field is empty"
+        );
+        assert_ne!(f.cost_at(2, 6), UNREACHABLE, "outside tile unreachable");
+    }
+
+    #[test]
+    fn goal_on_a_thick_wall_edge_routes_to_that_edge_not_the_far_side() {
+        // A 2-thick, 6-long blocked bar. The goal sits on its SOUTH edge (it
+        // touches open ground), like a resource tile a villager must reach the
+        // gatherable side of. Seeding the whole region's rim (the earlier bug)
+        // would make the NORTH rim a zero-cost source too, wedging a unit that
+        // approached from the north. The goal's own edge must stay cheaper.
+        let nav =
+            NavGrid::from_blocked_fn(12, 12, |x, y| (3..=8).contains(&x) && (5..=6).contains(&y));
+        let f = integrate(&nav, (5, 6));
+        let south_neighbour = f.cost_at(5, 7); // the goal's own open edge
+        let north_rim = f.cost_at(5, 4); // reachable only by going around
+        assert!(
+            south_neighbour < north_rim,
+            "the goal's own edge must be cheaper than the far rim: {south_neighbour} vs {north_rim}"
+        );
+        let flow = flow_from(&f, &nav);
+        assert_ne!(
+            flow.dir_index_at(5, 3),
+            NO_DIR,
+            "a unit on the far side still has a route around the wall"
+        );
     }
 
     #[test]

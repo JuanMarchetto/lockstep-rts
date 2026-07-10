@@ -906,6 +906,7 @@ dependencies = [
  "bots",
  "lockstep",
  "sim-core",
+ "sim-data",
 ]
 
 [[package]]

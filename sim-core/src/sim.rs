@@ -11,7 +11,7 @@ use crate::store::{SlotId, Slots};
 use crate::terrain::{MAP_SIDE, TerrainGrid, Tile, TilePos};
 
 pub const TICK_RATE: u32 = 20;
-pub const SIM_VERSION: u16 = 12;
+pub const SIM_VERSION: u16 = 14;
 pub const N_PLAYERS: usize = 2;
 
 const ARRIVE_RAW: i32 = 1 << 14;
@@ -215,6 +215,12 @@ fn interact_reach(footprint: (u16, u16)) -> i32 {
     (i32::from(footprint.0.max(footprint.1)) << 16) / 2 + 65536
 }
 
+/// Farms are walkable: units gather standing on the plot and never wedge
+/// against it returning to a drop-off. Every other building blocks the grid.
+fn building_blocks_nav(btype: BuildingType) -> bool {
+    !matches!(btype, BuildingType::Farm)
+}
+
 fn building_center(anchor: TilePos, footprint: (u16, u16)) -> Vec2Fx {
     Vec2Fx::new(
         Fx::from_bits(((u32::from(anchor.x) << 16) + ((u32::from(footprint.0) << 16) / 2)) as i32),
@@ -369,9 +375,11 @@ impl Sim {
         };
         let (fw, fh) = stats.footprint;
         let pop_provided = stats.pop_provided;
-        for dy in 0..fh {
-            for dx in 0..fw {
-                self.nav.set_blocked(anchor.x + dx, anchor.y + dy, true);
+        if building_blocks_nav(btype) {
+            for dy in 0..fh {
+                for dx in 0..fw {
+                    self.nav.set_blocked(anchor.x + dx, anchor.y + dy, true);
+                }
             }
         }
         if complete {
@@ -546,6 +554,23 @@ impl Sim {
         }
     }
 
+    fn buildings_in_footprint(&self, anchor: (u16, u16), footprint: (u16, u16)) -> Vec<SlotId> {
+        let (ax0, ay0) = (u32::from(anchor.0), u32::from(anchor.1));
+        let (ax1, ay1) = (ax0 + u32::from(footprint.0), ay0 + u32::from(footprint.1));
+        self.buildings
+            .slots
+            .iter_live()
+            .filter(|id| {
+                let b = id.index as usize;
+                let ba = self.buildings.anchor[b];
+                let (bfw, bfh) = self.data.building(self.buildings.btype[b]).footprint;
+                let (bx0, by0) = (u32::from(ba.x), u32::from(ba.y));
+                let (bx1, by1) = (bx0 + u32::from(bfw), by0 + u32::from(bfh));
+                ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
+            })
+            .collect()
+    }
+
     fn apply_build(
         &mut self,
         player: u8,
@@ -571,6 +596,19 @@ impl Sim {
                 }
             }
         }
+        // Walkable farms do not block the grid, so the nav check above cannot
+        // catch a footprint overlap. You may pave over your OWN farm (a
+        // deliberate reorganisation of your base); everything else blocks the
+        // plot. In particular an enemy farm cannot be build-deleted — it must be
+        // harvested (the raid) or destroyed by attacking it, not razed for free.
+        let overlaps = self.buildings_in_footprint(anchor, (fw, fh));
+        let all_own_farms = overlaps.iter().all(|id| {
+            let b = id.index as usize;
+            self.buildings.btype[b] == BuildingType::Farm && self.buildings.player[b] == player
+        });
+        if !all_own_farms {
+            return;
+        }
         let builders: Vec<SlotId> = units
             .iter()
             .copied()
@@ -587,6 +625,9 @@ impl Sim {
             return;
         }
         ps.wood -= cost_wood;
+        for farm in overlaps {
+            self.kill_building(farm);
+        }
         let site = self.spawn_site(
             btype,
             player,
@@ -2027,6 +2068,10 @@ impl Sim {
     pub(crate) fn test_move_target(&self, row: usize) -> Option<Vec2Fx> {
         self.units.move_target[row]
     }
+
+    pub(crate) fn test_set_nav_blocked(&mut self, x: u16, y: u16, blocked: bool) {
+        self.nav.set_blocked(x, y, blocked);
+    }
 }
 
 #[cfg(test)]
@@ -2186,6 +2231,44 @@ mod tests {
         assert!(
             d1 < d0 / 4,
             "unit should cross most of the map: {d0:?} -> {d1:?}"
+        );
+    }
+
+    // A dense group ordered through a single one-tile gap must funnel through
+    // it, not knot into a standing-wave equilibrium on the approach side.
+    #[test]
+    fn a_crowd_funnels_through_a_one_tile_gap() {
+        let mut s = sim();
+        // Clear a corridor, then wall x=40 across the whole map with one gap at
+        // y=64 so the only crossing is that tile.
+        for y in 56..=72u16 {
+            for x in 22..=62u16 {
+                s.test_set_nav_blocked(x, y, false);
+            }
+        }
+        for y in 0..MAP_SIDE {
+            s.test_set_nav_blocked(40, y, true);
+        }
+        s.test_set_nav_blocked(40, 64, false);
+
+        let mut ids = Vec::new();
+        for k in 0..24u16 {
+            let x = 26 + k % 6;
+            let y = 61 + k / 6;
+            ids.push(s.test_spawn_unit(UnitType::Militia, 0, tile_center(x, y)));
+        }
+        let target = tile_center(58, 64);
+        s.tick(&[move_cmd(0, ids.clone(), target)]);
+        for _ in 0..3000 {
+            s.tick(&[]);
+        }
+        let crossed = ids
+            .iter()
+            .filter(|id| s.unit_pos(**id).is_some_and(|p| (p.x.to_bits() >> 16) > 44))
+            .count();
+        assert!(
+            crossed >= 22,
+            "the crowd must funnel through the gap: only {crossed}/24 crossed"
         );
     }
 
@@ -3113,6 +3196,27 @@ mod tests {
             GameData::load().rules.farm_food as u16,
             "completion must seed the farm's food"
         );
+    }
+
+    #[test]
+    fn a_wall_blocks_the_grid_unlike_a_walkable_farm() {
+        let mut s = sim();
+        let a = grass_anchor_near_tc(&s);
+        let builders: Vec<SlotId> = s.live_unit_ids(0).into_iter().take(2).collect();
+        s.tick(&[build_cmd(0, builders, BuildingType::Wall, (a.x, a.y))]);
+        assert!(
+            s.nav_blocked(a.x, a.y),
+            "a wall site blocks the grid immediately, unlike a walkable farm"
+        );
+        let wall = *s.live_building_ids(0).last().unwrap();
+        for _ in 0..2500 {
+            s.tick(&[]);
+            if s.building_complete(wall) == Some(true) {
+                break;
+            }
+        }
+        assert_eq!(s.building_complete(wall), Some(true), "the wall completes");
+        assert!(s.nav_blocked(a.x, a.y), "a completed wall still blocks");
     }
 
     #[test]

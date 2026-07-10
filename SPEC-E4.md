@@ -46,7 +46,7 @@ Ungarrison { building }          everyone out, placed on free tiles around the f
 
 ### Bot
 
-**Deferred.** The intended upgrade — threatened villagers garrison the town center and its arrows handle raiders — was implemented and then reverted: a bot that hides workers behind a shooting town center becomes an unbreakable turtle and matches never resolve. The garrison mechanic is fully playable by humans and covered by the sim tests; giving the bot a garrison strategy that does not stalemate is future work, alongside the large-army chokepoint pathing that the same experiments exposed.
+**Implemented as a transient last-resort in E5** (see SPEC-E5, Fix D). The first attempt — hiding workers behind a shooting town center on any raid — was reverted because the turtle never resolved. E5 makes it safe: workers shelter only under a real assault with no home guard, the shelter decays and releases automatically, and (crucially) rams now break a turtle regardless, so the stalemate the first attempt caused no longer exists.
 
 ### Tests
 

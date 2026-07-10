@@ -226,6 +226,26 @@ fn building_glyph(bt: BuildingType, px: Vec2, size: Vec2, z: f32) {
             }
             draw_circle(c.x, c.y, 2.2 * z, dark);
         }
+        BuildingType::Wall => {
+            draw_rectangle(
+                px.x + 1.0 * z,
+                px.y + 1.0 * z,
+                size.x - 2.0 * z,
+                size.y - 2.0 * z,
+                dark,
+            );
+            for k in 1..3 {
+                let y = px.y + size.y * (k as f32 / 3.0);
+                draw_line(
+                    px.x + 1.0 * z,
+                    y,
+                    px.x + size.x - 1.0 * z,
+                    y,
+                    0.8 * z,
+                    light,
+                );
+            }
+        }
     }
 }
 
@@ -760,6 +780,7 @@ fn panel_buttons(sim: &Sim, data: &GameData, me: u8, ui: &Ui) -> Vec<PanelButton
                 (BuildingType::ArcheryRange, 'R'),
                 (BuildingType::Tower, 'T'),
                 (BuildingType::Farm, 'F'),
+                (BuildingType::Wall, 'G'),
             ];
             for (bt, key) in builds {
                 let st = data.building(bt);
@@ -1189,6 +1210,7 @@ async fn main() {
                 (KeyCode::R, BuildingType::ArcheryRange),
                 (KeyCode::T, BuildingType::Tower),
                 (KeyCode::F, BuildingType::Farm),
+                (KeyCode::G, BuildingType::Wall),
             ] {
                 if is_key_pressed(key) {
                     ui.build_mode = Some(bt);
@@ -1549,22 +1571,43 @@ async fn main() {
         if let Some(bt) = ui.build_mode {
             let fp = data.building(bt).footprint;
             let anchor = vec2(w.x.floor(), w.y.floor());
-            let ok = (0..fp.1).all(|dy| {
+            let (ax, ay) = (anchor.x as i64, anchor.y as i64);
+            let (aw, ah) = (i64::from(fp.0), i64::from(fp.1));
+            let on_grass = (0..fp.1).all(|dy| {
                 (0..fp.0).all(|dx| {
                     let x = anchor.x as u16 + dx;
                     let y = anchor.y as u16 + dy;
-                    x < MAP_SIDE
-                        && y < MAP_SIDE
-                        && sim.terrain().tile(x, y) == Tile::Grass
-                        && !sim.nav_blocked(x, y)
+                    x < MAP_SIDE && y < MAP_SIDE && sim.terrain().tile(x, y) == Tile::Grass
                 })
             });
+            // Walkable farms no longer block nav, so overlap must be checked
+            // against buildings directly: a solid building or an enemy farm
+            // blocks the plot; your own farm is razed and replaced (a warning).
+            let mut hits_solid = false;
+            let mut replaces_own_farm = false;
+            for (_, obt, opl, oa, _) in sim.buildings_render() {
+                let (bw, bh) = data.building(obt).footprint;
+                let overlap = ax < i64::from(oa.x) + i64::from(bw)
+                    && i64::from(oa.x) < ax + aw
+                    && ay < i64::from(oa.y) + i64::from(bh)
+                    && i64::from(oa.y) < ay + ah;
+                if overlap {
+                    if obt == BuildingType::Farm && opl == me {
+                        replaces_own_farm = true;
+                    } else {
+                        hits_solid = true;
+                    }
+                }
+            }
+            let valid = on_grass && !hits_solid;
             let px = anchor * tile_px - cam_px;
             let size = vec2(f32::from(fp.0), f32::from(fp.1)) * tile_px;
-            let color = if ok {
-                Color::from_rgba(80, 220, 80, 120)
-            } else {
+            let color = if !valid {
                 Color::from_rgba(220, 60, 60, 120)
+            } else if replaces_own_farm {
+                Color::from_rgba(230, 205, 55, 140)
+            } else {
+                Color::from_rgba(80, 220, 80, 120)
             };
             draw_rectangle(px.x, px.y, size.x, size.y, color);
             building_glyph(bt, px, size, ui.zoom);
