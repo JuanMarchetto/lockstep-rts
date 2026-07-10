@@ -10,7 +10,8 @@ A renewable food source that reuses the existing resource pipeline end to end �
 - **On completion** the farm writes `farm_food` (175) onto the resource grid at its anchor tile. Farm tiles sit on grass, and the gather-kind rule ("Forest → wood, anything else → food") already classifies them as food; `Gather { tile }`, gather range against blocked tiles, drop-off and depletion all work unchanged.
 - **On depletion** (anchor resource reaches 0) the farm collapses: the building is removed like a destroyed one (nav unblocks, pop effects none — farms grant no pop). Replanting is building a new farm, so food income becomes wood-limited instead of finite.
 - Cancelling/destroying an incomplete or working farm zeroes its remaining anchor resource (no orphaned resource on bare grass).
-- Client: farm joins the villager build menu (`F` hotkey, icon: sown rows). Bot: when it wants food gatherers but no explored food resource is reachable, it builds a farm near the town center instead of walking villagers across the map.
+- **Raiding is intended** (decided during E4 review): a farm's food belongs to whoever harvests it, not to its builder. Enemy villagers may `Gather` an exposed farm — stealing the food into their own stockpile and, if they drain it dry, starving the building to collapse. The mechanic is symmetric: the client routes a right-click on any farm's footprint (own or enemy) to `Gather` its anchor for the selected villagers, ahead of `Attack`. This rewards map control and punishes undefended expansion; balance (a villager banks up to `farm_food`) is a live tuning knob, not a bug. Forest and berries remain neutral resources as before.
+- Client: farm joins the villager build menu (`F` hotkey, icon: sown rows), and a click anywhere on a 2x2 farm gathers its anchor (the only tile carrying food). Bot: when it wants food gatherers but no explored food resource is reachable, it builds a farm near the town center; it also gathers scouted enemy farms (the raid mechanic falls out of the same code).
 - Data: `data_hash` changes with the new RON entry; replays from earlier versions are refused by the existing header checks.
 - Tests: build → completion seeds resource; villagers harvest a farm to exhaustion and the building collapses, nav unblocks; food conservation (stockpile gain == farm food spent); hash sensitivity via the resource grid (already covered) plus the collapse path; bot builds a farm when berries run out.
 
@@ -45,7 +46,7 @@ Ungarrison { building }          everyone out, placed on free tiles around the f
 
 ### Bot
 
-Raid defense upgrades: threatened villagers garrison the town center when capacity allows (the mob remains the fallback when it does not); the garrisoned TC's arrows handle lone raiders. The bot ungarrisons when no intruder has been visible near home for a while.
+**Deferred.** The intended upgrade — threatened villagers garrison the town center and its arrows handle raiders — was implemented and then reverted: a bot that hides workers behind a shooting town center becomes an unbreakable turtle and matches never resolve. The garrison mechanic is fully playable by humans and covered by the sim tests; giving the bot a garrison strategy that does not stalemate is future work, alongside the large-army chokepoint pathing that the same experiments exposed.
 
 ### Tests
 

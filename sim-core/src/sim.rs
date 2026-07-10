@@ -11,7 +11,7 @@ use crate::store::{SlotId, Slots};
 use crate::terrain::{MAP_SIDE, TerrainGrid, Tile, TilePos};
 
 pub const TICK_RATE: u32 = 20;
-pub const SIM_VERSION: u16 = 11;
+pub const SIM_VERSION: u16 = 12;
 pub const N_PLAYERS: usize = 2;
 
 const ARRIVE_RAW: i32 = 1 << 14;
@@ -207,6 +207,12 @@ fn build_discs(max_radius: i16) -> Vec<Vec<(i16, i16)>> {
             disc
         })
         .collect()
+}
+
+/// Fixed-point reach from a unit to a building it works at or garrisons:
+/// half the footprint plus one tile.
+fn interact_reach(footprint: (u16, u16)) -> i32 {
+    (i32::from(footprint.0.max(footprint.1)) << 16) / 2 + 65536
 }
 
 fn building_center(anchor: TilePos, footprint: (u16, u16)) -> Vec2Fx {
@@ -471,8 +477,7 @@ impl Sim {
                     let b = site.index as usize;
                     let stats = self.data.building(self.buildings.btype[b]);
                     let center = building_center(self.buildings.anchor[b], stats.footprint);
-                    let reach =
-                        (i32::from(stats.footprint.0.max(stats.footprint.1)) << 16) / 2 + 65536;
+                    let reach = interact_reach(stats.footprint);
                     let d = center - self.units.pos[i];
                     if d.mag().to_bits() <= reach {
                         self.units.move_target[i] = None;
@@ -496,8 +501,7 @@ impl Sim {
                         continue;
                     }
                     let center = building_center(self.buildings.anchor[b], stats.footprint);
-                    let reach =
-                        (i32::from(stats.footprint.0.max(stats.footprint.1)) << 16) / 2 + 65536;
+                    let reach = interact_reach(stats.footprint);
                     let d = center - self.units.pos[i];
                     if d.mag().to_bits() <= reach {
                         let uid = SlotId {
@@ -602,7 +606,7 @@ impl Sim {
     fn apply_attack(&mut self, player: u8, units: &[SlotId], target: CombatTarget) {
         let valid_enemy = match target {
             CombatTarget::Unit(id) => {
-                self.units.slots.is_live(id) && self.units.player[id.index as usize] != player
+                self.is_targetable_unit(id) && self.units.player[id.index as usize] != player
             }
             CombatTarget::Building(id) => {
                 self.buildings.slots.is_live(id)
@@ -886,7 +890,6 @@ impl Sim {
             let arrows = self.buildings.garrison[b].len() as u32;
             let attack = stats.attack + arrows;
             if attack == 0
-                || (stats.attack == 0 && arrows == 0)
                 || !self.buildings.complete[b]
                 || self.buildings.cooldown[b] > 0
                 || !self.buildings.slots.is_live(SlotId {
@@ -1077,7 +1080,7 @@ impl Sim {
             let b = site.index as usize;
             let stats = self.data.building(self.buildings.btype[b]);
             let center = building_center(self.buildings.anchor[b], stats.footprint);
-            let reach = (i32::from(stats.footprint.0.max(stats.footprint.1)) << 16) / 2 + 65536;
+            let reach = interact_reach(stats.footprint);
             let d = center - self.units.pos[i];
             if d.mag().to_bits() <= reach {
                 crew[b] += 1;
@@ -1150,7 +1153,8 @@ impl Sim {
         }
     }
 
-    fn free_tile_around(&self, anchor: TilePos, fw: u16, fh: u16) -> Option<(u16, u16)> {
+    /// In-bounds tiles ringing a footprint, in a fixed order.
+    fn footprint_ring(&self, anchor: TilePos, fw: u16, fh: u16) -> Vec<(u16, u16)> {
         let x0 = i32::from(anchor.x) - 1;
         let y0 = i32::from(anchor.y) - 1;
         let x1 = i32::from(anchor.x) + i32::from(fw);
@@ -1167,8 +1171,17 @@ impl Sim {
             ring.push((x, y1));
         }
         ring.into_iter()
-            .find(|(x, y)| !self.nav.is_blocked(*x, *y))
+            .filter(|(x, y)| {
+                *x >= 0 && *y >= 0 && *x < i32::from(MAP_SIDE) && *y < i32::from(MAP_SIDE)
+            })
             .map(|(x, y)| (x as u16, y as u16))
+            .collect()
+    }
+
+    fn free_tile_around(&self, anchor: TilePos, fw: u16, fh: u16) -> Option<(u16, u16)> {
+        self.footprint_ring(anchor, fw, fh)
+            .into_iter()
+            .find(|(x, y)| !self.nav.is_blocked(i32::from(*x), i32::from(*y)))
     }
 
     fn take_resource(&mut self, i: usize, tile: (u16, u16)) {
@@ -1253,7 +1266,7 @@ impl Sim {
             let b = row as usize;
             let stats = self.data.building(self.buildings.btype[b]);
             let center = building_center(self.buildings.anchor[b], stats.footprint);
-            let reach = (i32::from(stats.footprint.0.max(stats.footprint.1)) << 16) / 2 + 65536;
+            let reach = interact_reach(stats.footprint);
             (center, reach)
         })
     }
@@ -1702,9 +1715,13 @@ impl Sim {
                 let (fw, fh) = self.data.building(self.buildings.btype[b]).footprint;
                 let anchor = self.buildings.anchor[b];
                 let list = std::mem::take(&mut self.buildings.garrison[b]);
+                // Distinct ring tiles: free_tile_around only sees nav, not
+                // units, so without consuming tiles every unit would stack on
+                // the same spot.
+                let mut ring = self.footprint_ring(anchor, fw, fh).into_iter();
                 let mut kept = Vec::new();
                 for uid in list {
-                    match self.free_tile_around(anchor, fw, fh) {
+                    match ring.find(|(x, y)| !self.nav.is_blocked(i32::from(*x), i32::from(*y))) {
                         Some((x, y)) => {
                             let i = uid.index as usize;
                             self.units.pos[i] = tile_center(x, y);
@@ -3124,6 +3141,71 @@ mod tests {
         assert!(
             gained >= u32::from(GameData::load().rules.farm_food as u16) - 10,
             "the farm's food must reach the stockpile, gained {gained}"
+        );
+    }
+
+    #[test]
+    fn an_enemy_can_raid_your_farm_for_food_and_starve_it_down() {
+        // Farm raiding is a deliberate feature: an exposed farm is fair
+        // economic game, and starving it dry razes it (SPEC-E4).
+        let mut s = sim();
+        let (farm, a) = completed_farm(&mut s);
+        let stock0 = s.player(1).food;
+        let raiders: Vec<SlotId> = (0..3)
+            .map(|k| {
+                s.test_spawn_unit(
+                    UnitType::Villager,
+                    1,
+                    tile_center(a.x.saturating_sub(1), a.y + k),
+                )
+            })
+            .collect();
+        let _ = (farm, stock0);
+        let food_start = s.resource_at(a.x, a.y);
+        s.tick(&[gather_cmd(1, raiders.clone(), (a.x, a.y))]);
+        let mut ever_carried = false;
+        for _ in 0..1500 {
+            s.tick(&[]);
+            ever_carried |= raiders
+                .iter()
+                .any(|id| s.unit_carried(*id).is_some_and(|(_, n)| n > 0));
+        }
+        assert!(ever_carried, "raiders pick up the enemy's food");
+        assert!(
+            s.resource_at(a.x, a.y) < food_start,
+            "raiding drains the enemy farm ({} left of {food_start})",
+            s.resource_at(a.x, a.y)
+        );
+        // Collapse-when-emptied shares the own-farm path, proven separately.
+    }
+
+    #[test]
+    fn ungarrison_spreads_units_across_distinct_tiles() {
+        let mut s = sim();
+        let (tc, a) = tc_of(&s, 0);
+        let units: Vec<SlotId> = (0..5)
+            .map(|k| s.test_spawn_unit(UnitType::Militia, 0, tile_center(a.x + 4, a.y + 4 + k)))
+            .collect();
+        s.tick(&[garrison_cmd(0, units.clone(), tc)]);
+        for _ in 0..600 {
+            s.tick(&[]);
+        }
+        assert_eq!(s.building_garrison(tc), Some(5));
+        s.tick(&[ungarrison_cmd(0, tc)]);
+        let mut tiles: Vec<(u16, u16)> = units
+            .iter()
+            .filter_map(|id| s.unit_pos(*id).map(tile_of))
+            .collect();
+        tiles.sort_unstable();
+        let unique = {
+            let mut t = tiles.clone();
+            t.dedup();
+            t.len()
+        };
+        assert_eq!(
+            unique,
+            tiles.len(),
+            "released units must not stack: {tiles:?}"
         );
     }
 

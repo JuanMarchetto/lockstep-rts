@@ -503,6 +503,27 @@ fn enemy_at(sim: &Sim, data: &GameData, me: u8, w: Vec2) -> Option<CombatTarget>
     best.map(|(_, t)| t)
 }
 
+/// The anchor of a farm whose footprint the cursor is over, if the tile is
+/// explored and the farm still has food. Any owner — enemy farms are fair
+/// game to raid.
+fn farm_at(sim: &Sim, data: &GameData, w: Vec2) -> Option<(u16, u16)> {
+    for (_, bt, _, a, _) in sim.buildings_render() {
+        if bt != BuildingType::Farm {
+            continue;
+        }
+        let fp = data.building(bt).footprint;
+        if w.x >= f32::from(a.x)
+            && w.x < f32::from(a.x + fp.0)
+            && w.y >= f32::from(a.y)
+            && w.y < f32::from(a.y + fp.1)
+            && sim.resource_at(a.x, a.y) > 0
+        {
+            return Some((a.x, a.y));
+        }
+    }
+    None
+}
+
 fn own_building_at(sim: &Sim, data: &GameData, me: u8, w: Vec2) -> Option<SlotId> {
     for (id, bt, pl, a, _) in sim.buildings_render() {
         if pl != me {
@@ -664,7 +685,7 @@ fn decode_step(step: &lockstep::TurnInputs) -> Result<Vec<PlayerCommand>, String
     Ok(batch)
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 enum PanelAction {
     Build(BuildingType),
     Train(SlotId, UnitType),
@@ -1346,10 +1367,20 @@ async fn main() {
                             .find(|(id, ..)| id == b)
                             .is_some_and(|(_, bt, ..)| data.building(bt).garrison_capacity > 0)
                 });
+                let villagers = selected_villagers(&sim, &ui);
+                // A click anywhere on a farm's footprint gathers its anchor
+                // tile (the only tile with the food) — own farm or a raid on
+                // the enemy's; farm harvest wins over Attack for villagers.
+                let farm_anchor = farm_at(&sim, &data, w).filter(|_| !villagers.is_empty());
                 let kind = if let Some(building) = garrison_target {
                     CommandKind::Garrison {
                         units: ui.selection.clone(),
                         building,
+                    }
+                } else if let Some((tx, ty)) = farm_anchor {
+                    CommandKind::Gather {
+                        units: villagers,
+                        tile: (tx, ty),
                     }
                 } else if let Some(target) = enemy_at(&sim, &data, me, w) {
                     CommandKind::Attack {
@@ -1359,7 +1390,6 @@ async fn main() {
                 } else {
                     let (tx, ty) = (w.x.floor() as u16, w.y.floor() as u16);
                     let on_resource = tx < MAP_SIDE && ty < MAP_SIDE && sim.resource_at(tx, ty) > 0;
-                    let villagers = selected_villagers(&sim, &ui);
                     if on_resource && !villagers.is_empty() {
                         CommandKind::Gather {
                             units: villagers,
