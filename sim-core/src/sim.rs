@@ -11,7 +11,7 @@ use crate::store::{SlotId, Slots};
 use crate::terrain::{MAP_SIDE, TerrainGrid, Tile, TilePos};
 
 pub const TICK_RATE: u32 = 20;
-pub const SIM_VERSION: u16 = 6;
+pub const SIM_VERSION: u16 = 7;
 pub const N_PLAYERS: usize = 2;
 
 const ARRIVE_RAW: i32 = 1 << 14;
@@ -84,6 +84,8 @@ pub struct Buildings {
     pub progress: Vec<u32>,
     pub complete: Vec<bool>,
     pub cooldown: Vec<u32>,
+    /// Remaining research ticks (age-up) — blocks the training queue.
+    pub researching: Vec<Option<u32>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,6 +110,36 @@ pub struct Sim {
     /// Remaining resource per tile (Forest/Berries tiles only, 0 elsewhere).
     resources: Vec<u16>,
     result: Option<MatchResult>,
+    fog: [Fog; N_PLAYERS],
+    /// Disc offsets per integer radius, shared by every LOS stamp.
+    discs: Vec<Vec<(i16, i16)>>,
+}
+
+/// One bit per tile; 128*128 tiles = 256 u64 words per grid.
+#[derive(Clone)]
+pub struct Fog {
+    pub explored: Vec<u64>,
+    pub visible: Vec<u64>,
+}
+
+impl Fog {
+    fn new() -> Fog {
+        let words = usize::from(MAP_SIDE) * usize::from(MAP_SIDE) / 64;
+        Fog {
+            explored: vec![0; words],
+            visible: vec![0; words],
+        }
+    }
+
+    fn get(grid: &[u64], x: u16, y: u16) -> bool {
+        let idx = usize::from(y) * usize::from(MAP_SIDE) + usize::from(x);
+        grid[idx >> 6] & (1u64 << (idx & 63)) != 0
+    }
+
+    fn set(grid: &mut [u64], x: u16, y: u16) {
+        let idx = usize::from(y) * usize::from(MAP_SIDE) + usize::from(x);
+        grid[idx >> 6] |= 1u64 << (idx & 63);
+    }
 }
 
 pub fn data_hash() -> u64 {
@@ -138,6 +170,34 @@ pub fn tile_center(x: u16, y: u16) -> Vec2Fx {
         Fx::from_bits(((u32::from(x) << 16) | 0x8000) as i32),
         Fx::from_bits(((u32::from(y) << 16) | 0x8000) as i32),
     )
+}
+
+fn stamp_disc(grid: &mut [u64], disc: &[(i16, i16)], cx: u16, cy: u16) {
+    for (dx, dy) in disc {
+        let x = i32::from(cx) + i32::from(*dx);
+        let y = i32::from(cy) + i32::from(*dy);
+        if x >= 0 && y >= 0 && x < i32::from(MAP_SIDE) && y < i32::from(MAP_SIDE) {
+            Fog::set(grid, x as u16, y as u16);
+        }
+    }
+}
+
+fn build_discs(max_radius: i16) -> Vec<Vec<(i16, i16)>> {
+    (0..=max_radius)
+        .map(|r| {
+            let mut disc = Vec::new();
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if i32::from(dx) * i32::from(dx) + i32::from(dy) * i32::from(dy)
+                        <= i32::from(r) * i32::from(r)
+                    {
+                        disc.push((dx, dy));
+                    }
+                }
+            }
+            disc
+        })
+        .collect()
 }
 
 fn building_center(anchor: TilePos, footprint: (u16, u16)) -> Vec2Fx {
@@ -195,10 +255,13 @@ impl Sim {
             buildings: Buildings::default(),
             resources,
             result: None,
+            fog: [Fog::new(), Fog::new()],
+            discs: build_discs(12),
         };
         for (p, start) in starts.iter().enumerate() {
             sim.spawn_start(p as u8, *start);
         }
+        sim.fog_tick();
         sim
     }
 
@@ -307,6 +370,7 @@ impl Sim {
             self.buildings.progress[i] = 0;
             self.buildings.complete[i] = complete;
             self.buildings.cooldown[i] = 0;
+            self.buildings.researching[i] = None;
         } else {
             self.buildings.btype.push(btype);
             self.buildings.player.push(player);
@@ -317,6 +381,7 @@ impl Sim {
             self.buildings.progress.push(0);
             self.buildings.complete.push(complete);
             self.buildings.cooldown.push(0);
+            self.buildings.researching.push(None);
         }
         id
     }
@@ -328,8 +393,10 @@ impl Sim {
         self.economy_tick();
         self.construction_tick();
         self.production_tick();
+        self.research_tick();
         self.combat_tick();
         self.move_units();
+        self.fog_tick();
         self.tick_count += 1;
     }
 
@@ -595,6 +662,56 @@ impl Sim {
         self.buildings.slots.kill(id);
     }
 
+    fn apply_ageup(&mut self, player: u8, building: SlotId) {
+        if !self.owns_building(player, building) {
+            return;
+        }
+        let b = building.index as usize;
+        if self.buildings.btype[b] != BuildingType::TownCenter
+            || !self.buildings.complete[b]
+            || self.buildings.researching[b].is_some()
+        {
+            return;
+        }
+        let cost = self.data.rules.age2_cost_food;
+        let time = self.data.rules.age2_research_time;
+        let ps = &mut self.players[usize::from(player)];
+        if ps.age != 1 || ps.food < cost {
+            return;
+        }
+        ps.food -= cost;
+        self.buildings.researching[b] = Some(time);
+    }
+
+    fn research_tick(&mut self) {
+        let live: Vec<u32> = self
+            .buildings
+            .slots
+            .iter_live()
+            .map(|id| id.index)
+            .collect();
+        for b in live {
+            let b = b as usize;
+            let Some(remaining) = self.buildings.researching[b] else {
+                continue;
+            };
+            if remaining > 0 {
+                self.buildings.researching[b] = Some(remaining - 1);
+                continue;
+            }
+            self.buildings.researching[b] = None;
+            let player = self.buildings.player[b];
+            self.players[usize::from(player)].age = 2;
+            let unit_rows: Vec<u32> = self.units.slots.iter_live().map(|id| id.index).collect();
+            for i in unit_rows {
+                let i = i as usize;
+                if self.units.player[i] == player {
+                    self.units.hp[i] += self.data.unit(self.units.utype[i]).age2_hp_bonus;
+                }
+            }
+        }
+    }
+
     fn combat_tick(&mut self) {
         let live: Vec<u32> = self.units.slots.iter_live().map(|id| id.index).collect();
         for i in &live {
@@ -704,6 +821,60 @@ impl Sim {
         }
 
         self.check_match_result();
+    }
+
+    fn fog_tick(&mut self) {
+        for p in 0..N_PLAYERS as u8 {
+            let fog = &mut self.fog[usize::from(p)];
+            for w in fog.visible.iter_mut() {
+                *w = 0;
+            }
+        }
+        let unit_rows: Vec<u32> = self.units.slots.iter_live().map(|id| id.index).collect();
+        for i in unit_rows {
+            let i = i as usize;
+            let p = usize::from(self.units.player[i]);
+            let los = self.data.unit(self.units.utype[i]).los;
+            let (tx, ty) = tile_of(self.units.pos[i]);
+            stamp_disc(
+                &mut self.fog[p].visible,
+                &self.discs[usize::from(los).min(self.discs.len() - 1)],
+                tx,
+                ty,
+            );
+        }
+        let building_rows: Vec<u32> = self
+            .buildings
+            .slots
+            .iter_live()
+            .map(|id| id.index)
+            .collect();
+        for b in building_rows {
+            let b = b as usize;
+            if !self.buildings.complete[b] {
+                continue;
+            }
+            let p = usize::from(self.buildings.player[b]);
+            let stats = self.data.building(self.buildings.btype[b]);
+            let los = stats.los;
+            let a = self.buildings.anchor[b];
+            for dy in 0..stats.footprint.1 {
+                for dx in 0..stats.footprint.0 {
+                    stamp_disc(
+                        &mut self.fog[p].visible,
+                        &self.discs[usize::from(los).min(self.discs.len() - 1)],
+                        a.x + dx,
+                        a.y + dy,
+                    );
+                }
+            }
+        }
+        for p in 0..N_PLAYERS {
+            let fog = &mut self.fog[p];
+            for (e, v) in fog.explored.iter_mut().zip(fog.visible.iter()) {
+                *e |= v;
+            }
+        }
     }
 
     fn auto_acquire(&mut self, i: usize) {
@@ -999,6 +1170,16 @@ impl Sim {
             h.write_u32(self.buildings.progress[i]);
             h.write_u8(u8::from(self.buildings.complete[i]));
             h.write_u32(self.buildings.cooldown[i]);
+            match self.buildings.researching[i] {
+                Some(r) => {
+                    h.write_u8(1);
+                    h.write_u32(r);
+                }
+                None => {
+                    h.write_u8(0);
+                    h.write_u32(0);
+                }
+            }
             h.write_u8(self.buildings.queue[i].len() as u8);
             for (ut, remaining) in &self.buildings.queue[i] {
                 h.write_u8(ut.as_u8());
@@ -1019,6 +1200,14 @@ impl Sim {
         }
         for r in &self.resources {
             h.write_u16(*r);
+        }
+        for fog in &self.fog {
+            for w in &fog.explored {
+                h.write_u64(*w);
+            }
+            for w in &fog.visible {
+                h.write_u64(*w);
+            }
         }
         match self.result {
             None => {
@@ -1101,6 +1290,13 @@ impl Sim {
         self.result
     }
 
+    pub fn building_researching(&self, id: SlotId) -> Option<Option<u32>> {
+        self.buildings
+            .slots
+            .is_live(id)
+            .then(|| self.buildings.researching[id.index as usize])
+    }
+
     pub fn unit_hp(&self, id: SlotId) -> Option<u32> {
         self.units
             .slots
@@ -1113,6 +1309,18 @@ impl Sim {
             .slots
             .is_live(id)
             .then(|| self.buildings.hp[id.index as usize])
+    }
+
+    pub fn is_visible(&self, player: u8, x: u16, y: u16) -> bool {
+        Fog::get(&self.fog[usize::from(player)].visible, x, y)
+    }
+
+    pub fn is_explored(&self, player: u8, x: u16, y: u16) -> bool {
+        Fog::get(&self.fog[usize::from(player)].explored, x, y)
+    }
+
+    pub fn explored_words(&self, player: u8) -> &[u64] {
+        &self.fog[usize::from(player)].explored
     }
 
     pub fn nav_blocked(&self, x: u16, y: u16) -> bool {
@@ -1188,6 +1396,9 @@ impl Sim {
             CommandKind::Attack { units, target } => {
                 self.apply_attack(cmd.player, units, *target);
             }
+            CommandKind::AgeUp { building } => {
+                self.apply_ageup(cmd.player, *building);
+            }
             CommandKind::Train { building, unit } => {
                 self.apply_train(cmd.player, *building, *unit);
             }
@@ -1231,7 +1442,10 @@ impl Sim {
             return;
         }
         let b = building.index as usize;
-        if !self.buildings.complete[b] || self.buildings.queue[b].len() >= MAX_QUEUE {
+        if !self.buildings.complete[b]
+            || self.buildings.researching[b].is_some()
+            || self.buildings.queue[b].len() >= MAX_QUEUE
+        {
             return;
         }
         if !self
@@ -1428,6 +1642,18 @@ impl Sim {
 
     pub(crate) fn test_set_result(&mut self, v: Option<MatchResult>) {
         self.result = v;
+    }
+
+    pub(crate) fn test_set_researching(&mut self, row: usize, v: Option<u32>) {
+        self.buildings.researching[row] = v;
+    }
+
+    pub(crate) fn test_set_age(&mut self, p: usize, v: u8) {
+        self.players[p].age = v;
+    }
+
+    pub(crate) fn test_set_explored(&mut self, p: usize, x: u16, y: u16) {
+        Fog::set(&mut self.fog[p].explored, x, y);
     }
 
     pub(crate) fn test_set_rally(&mut self, row: usize, v: Option<Vec2Fx>) {
@@ -2286,6 +2512,176 @@ mod tests {
         let mut s = sim();
         s.test_set_result(Some(MatchResult::Winner(1)));
         assert_ne!(s.state_hash(), base, "match result not hashed");
+    }
+
+    fn ageup_cmd(player: u8, building: SlotId) -> PlayerCommand {
+        PlayerCommand {
+            player,
+            kind: CommandKind::AgeUp { building },
+        }
+    }
+
+    #[test]
+    fn ageup_researches_at_tc_and_advances_the_age() {
+        let mut s = sim();
+        let tc = own_tc(&s);
+        let rules = GameData::load().rules;
+        s.test_set_player_food(0, rules.age2_cost_food + 100);
+        let food0 = s.player(0).food;
+        s.tick(&[ageup_cmd(0, tc)]);
+        assert_eq!(s.player(0).food, food0 - rules.age2_cost_food);
+        assert!(s.building_researching(tc).unwrap().is_some());
+        assert_eq!(s.player(0).age, 1, "age flips only at completion");
+        for _ in 0..=rules.age2_research_time {
+            s.tick(&[]);
+        }
+        assert_eq!(s.player(0).age, 2);
+        assert_eq!(s.building_researching(tc).unwrap(), None);
+    }
+
+    #[test]
+    fn researching_tc_cannot_train_and_ageup_rejections_hold() {
+        let mut s = sim();
+        let tc = own_tc(&s);
+        let rules = GameData::load().rules;
+        s.test_set_player_food(0, rules.age2_cost_food + 500);
+        s.tick(&[ageup_cmd(0, tc)]);
+        let food_after = s.player(0).food;
+        s.tick(&[train_cmd(0, tc, UnitType::Villager)]);
+        assert_eq!(
+            s.player(0).food,
+            food_after,
+            "no training while researching"
+        );
+        assert!(s.building_queue(tc).unwrap().is_empty());
+
+        let mut a = sim();
+        let mut b = sim();
+        let tc_a = own_tc(&a);
+        a.test_set_player_food(0, 0);
+        b.test_set_player_food(0, 0);
+        a.tick(&[ageup_cmd(0, tc_a)]);
+        b.tick(&[]);
+        assert_eq!(a.state_hash(), b.state_hash(), "unaffordable age-up");
+
+        let mut a = sim();
+        let mut b = sim();
+        let tc_a = own_tc(&a);
+        a.test_set_age(0, 2);
+        b.test_set_age(0, 2);
+        a.test_set_player_food(0, 9999);
+        b.test_set_player_food(0, 9999);
+        a.tick(&[ageup_cmd(0, tc_a)]);
+        b.tick(&[]);
+        assert_eq!(a.state_hash(), b.state_hash(), "already age 2");
+    }
+
+    #[test]
+    fn age_two_unlocks_gated_units_and_boosts_veterans() {
+        let mut s = sim();
+        let a = grass_anchor_near_tc(&s);
+        let v: Vec<SlotId> = s.live_unit_ids(0).into_iter().take(1).collect();
+        s.test_set_player_wood(0, 500);
+        s.tick(&[build_cmd(0, v, BuildingType::Barracks, (a.x, a.y))]);
+        let barracks = *s.live_building_ids(0).last().unwrap();
+        s.test_set_complete(barracks.index as usize, true);
+        let militia = s.test_spawn_unit(UnitType::Militia, 0, tile_center(a.x, a.y + 4));
+        let hp_before = s.unit_hp(militia).unwrap();
+
+        let tc = own_tc(&s);
+        let rules = GameData::load().rules;
+        s.test_set_player_food(0, rules.age2_cost_food + 200);
+        s.tick(&[ageup_cmd(0, tc)]);
+        for _ in 0..=rules.age2_research_time {
+            s.tick(&[]);
+        }
+        assert_eq!(s.player(0).age, 2);
+        let bonus = GameData::load().unit(UnitType::Militia).age2_hp_bonus;
+        assert_eq!(
+            s.unit_hp(militia),
+            Some(hp_before + bonus),
+            "veterans get the age bonus retroactively"
+        );
+        s.test_set_player_food(0, 500);
+        s.tick(&[train_cmd(0, barracks, UnitType::Cavalry)]);
+        assert_eq!(
+            s.building_queue(barracks).unwrap().len(),
+            1,
+            "cavalry unlocked at age 2"
+        );
+    }
+
+    #[test]
+    fn hash_is_sensitive_to_research_state() {
+        let base = sim().state_hash();
+        let mut s = sim();
+        s.test_set_researching(0, Some(77));
+        assert_ne!(s.state_hash(), base, "researching not hashed");
+    }
+
+    #[test]
+    fn fog_starts_revealed_at_home_and_dark_at_the_enemy_base() {
+        let s = sim();
+        let anchors: Vec<(u8, TilePos)> = s
+            .buildings_render()
+            .filter(|(_, b, _, _, _)| *b == BuildingType::TownCenter)
+            .map(|(_, _, pl, a, _)| (pl, a))
+            .collect();
+        for (pl, a) in &anchors {
+            assert!(
+                s.is_visible(*pl, a.x + 1, a.y + 1),
+                "own TC visible to player {pl}"
+            );
+            assert!(s.is_explored(*pl, a.x + 1, a.y + 1));
+            let other = 1 - *pl;
+            assert!(
+                !s.is_explored(other, a.x + 1, a.y + 1),
+                "enemy base must start dark for player {other}"
+            );
+        }
+    }
+
+    #[test]
+    fn visible_is_always_a_subset_of_explored_and_explored_grows() {
+        let mut s = sim();
+        let scout = *s.live_unit_ids(0).last().unwrap();
+        s.tick(&[move_cmd(0, vec![scout], tile_center(100, 100))]);
+        let mut prev_explored = s.explored_words(0).to_vec();
+        for _ in 0..300 {
+            s.tick(&[]);
+            let now = s.explored_words(0);
+            for (p, n) in prev_explored.iter().zip(now.iter()) {
+                assert_eq!(p & !n, 0, "explored must never shrink");
+            }
+            prev_explored = now.to_vec();
+        }
+        let pop_before: u32 = {
+            let fresh = sim();
+            fresh.explored_words(0).iter().map(|w| w.count_ones()).sum()
+        };
+        let pop_after: u32 = s.explored_words(0).iter().map(|w| w.count_ones()).sum();
+        assert!(
+            pop_after > pop_before + 100,
+            "scouting must reveal terrain: {pop_before} -> {pop_after}"
+        );
+        for y in 0..MAP_SIDE {
+            for x in 0..MAP_SIDE {
+                if s.is_visible(0, x, y) {
+                    assert!(
+                        s.is_explored(0, x, y),
+                        "visible outside explored at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hash_is_sensitive_to_fog() {
+        let base = sim().state_hash();
+        let mut s = sim();
+        s.test_set_explored(0, 120, 3);
+        assert_ne!(s.state_hash(), base, "fog not hashed");
     }
 
     #[test]

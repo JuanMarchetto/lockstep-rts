@@ -35,6 +35,9 @@ pub enum CommandKind {
         units: Vec<SlotId>,
         target: CombatTarget,
     },
+    AgeUp {
+        building: SlotId,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

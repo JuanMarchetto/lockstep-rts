@@ -116,6 +116,11 @@ impl Replay {
                     out.extend_from_slice(&id.index.to_le_bytes());
                     out.extend_from_slice(&id.generation.to_le_bytes());
                 }
+                CommandKind::AgeUp { building } => {
+                    out.push(8);
+                    out.extend_from_slice(&building.index.to_le_bytes());
+                    out.extend_from_slice(&building.generation.to_le_bytes());
+                }
             }
         }
         out
@@ -195,6 +200,9 @@ impl Replay {
                         1 => CombatTarget::Building(c.slot_id()?),
                         _ => return Err(ReplayError::Limits),
                     },
+                },
+                8 => CommandKind::AgeUp {
+                    building: c.slot_id()?,
                 },
                 _ => return Err(ReplayError::Limits),
             };
@@ -466,7 +474,7 @@ mod prop_tests {
             proptest::num::i32::ANY,
             proptest::num::i32::ANY,
             proptest::num::u8::ANY,
-            0u8..8,
+            0u8..9,
         )
             .prop_map(|(ids, tx, ty, player, variant)| PlayerCommand {
                 player,
@@ -507,7 +515,7 @@ mod prop_tests {
                             [usize::from(player) % sim_data::N_BUILDING_TYPES],
                         anchor: (tx as u16, ty as u16),
                     },
-                    _ => CommandKind::Attack {
+                    7 => CommandKind::Attack {
                         units: ids,
                         target: if player % 2 == 0 {
                             CombatTarget::Unit(SlotId {
@@ -519,6 +527,12 @@ mod prop_tests {
                                 index: tx as u32,
                                 generation: ty as u32,
                             })
+                        },
+                    },
+                    _ => CommandKind::AgeUp {
+                        building: SlotId {
+                            index: tx as u32,
+                            generation: ty as u32,
                         },
                     },
                 },
