@@ -6,7 +6,7 @@ Why not WebRTC now: the client is a miniquad/macroquad wasm build loaded by mini
 
 ## Components
 
-- `relay` (bin crate): a tiny room server. `ws://host:9345/<room>`; the first two sockets in a room are paired. On join, the relay sends one binary **hello frame** `[0xFE, player_id]` (0 = first joiner = lockstep host); every subsequent binary frame from one peer is forwarded verbatim to the other. On a disconnect the relay closes the counterpart socket after forwarding a **gone frame** `[0xFD]`. A third socket joining an occupied room is refused (close). No persistence, no auth, no TLS — a dev/demo relay, run alongside `matchbox`-style local tooling.
+- `relay` (bin crate): a tiny room server. `ws://host:9345/<room>`; the first two sockets in a room are paired. On join, the relay sends one binary **hello frame** `[0xFE, player_id]` (0 = first joiner = lockstep host); when the second peer arrives both receive a **paired frame** `[0xFC]` — the host must not `Start` into an empty room. Every subsequent binary frame from one peer is forwarded verbatim to the other. On a disconnect the counterpart receives a **gone frame** `[0xFD]` and its socket is closed. A third socket joining an occupied room is refused (close). No persistence, no auth, no TLS — a dev/demo relay.
 - `net` (lib crate): `WsTransport` implementing `lockstep::Transport`.
   - Native: `tungstenite` over a non-blocking `TcpStream`; no async runtime.
   - wasm: a miniquad JS plugin (`js/net_shim.js`, vendored next to `mq_js_bundle.js`) exposing connect/state/send/recv over the browser `WebSocket`, bridged with `sapp-jsutils`. The same plugin exposes `location.search` so the client can read `?room=`.
@@ -16,7 +16,7 @@ Why not WebRTC now: the client is a miniquad/macroquad wasm build loaded by mini
 ## Session flow
 
 1. Both clients connect to the relay room and render "waiting for opponent — room NAME" while pumping the transport.
-2. When the hello assigns player 0, that client hosts: it draws the seed from entropy (the one permitted randomness, outside the deterministic boundary) and calls `start_local(seed)`; `SessionConfig` carries `app_version = SIM_VERSION` and `content_hash = data_hash()`.
+2. When the hello assigns player 0 and the paired frame arrives, that client hosts: it draws the seed from entropy (the one permitted randomness, outside the deterministic boundary) and calls `start_local(seed)`; `SessionConfig` carries `app_version = SIM_VERSION` and `content_hash = data_hash()`.
 3. Both sides construct `Sim::new(seed)` on `Started` and enter the shared render/input loop (identical to vs-bot mode; the bot is simply absent and the opponent's commands arrive through the session).
 4. Loop coupling: the existing tick accumulator asks for ticks; the client steps the sim only through `try_step` turns (ticks_per_turn 2, input_delay 2, hash_period 20). Local commands are `encode_batch`-ed and `submit_local`-ed; an empty payload means "no commands" and is never decoded. Every hash-period tick the client calls `report_hash`.
 5. Stall (peer slow/gone): the sim freezes on the current tick, HUD shows "waiting for opponent". `PeerLeft` ends the match with a banner. `Desync` shows both hashes and freezes input — a desync is a bug, never something to play through. `VersionMismatch`/`ConfigMismatch` render which side is stale.

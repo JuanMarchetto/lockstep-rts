@@ -1,0 +1,13 @@
+[package]
+name = "relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dev WebSocket room relay: pairs two peers per room and forwards frames verbatim."
+
+[dependencies]
+tungstenite = "0.24"
+
+[dev-dependencies]
+lockstep = { path = "../lockstep" }
+net = { path = "../net" }

@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 bots = { path = "../bots" }
+lockstep = { path = "../lockstep" }
 macroquad = "0.4"
+net = { path = "../net" }
 sim-core = { path = "../sim-core" }
 sim-data = { path = "../sim-data" }

@@ -1,8 +1,13 @@
+use std::collections::VecDeque;
+
 use bots::Bot;
+use lockstep::{Event, Session, SessionConfig, TurnConfig};
 use macroquad::prelude::*;
+use net::WsTransport;
 use sim_core::command::{CombatTarget, CommandKind, PlayerCommand};
 use sim_core::fx::{Fx, Vec2Fx};
-use sim_core::sim::{MatchResult, Sim, SimConfig, TICK_RATE, tile_of};
+use sim_core::replay::{decode_batch, encode_batch};
+use sim_core::sim::{MatchResult, SIM_VERSION, Sim, SimConfig, TICK_RATE, data_hash, tile_of};
 use sim_core::store::SlotId;
 use sim_core::terrain::{MAP_SIDE, Tile};
 use sim_data::{BuildingType, GameData, UnitType};
@@ -13,7 +18,7 @@ const MAX_PENDING_TIME: f32 = 0.25;
 const CAM_SPEED: f32 = 480.0;
 const MINIMAP_PX: f32 = 160.0;
 const PANEL_H: f32 = 88.0;
-const ME: u8 = 0;
+const DEFAULT_SIGNAL: &str = "ws://127.0.0.1:9345";
 
 const PLAYER_COLORS: [Color; 2] = [GOLD, SKYBLUE];
 
@@ -75,14 +80,14 @@ fn terrain_texture(sim: &Sim) -> Texture2D {
     tex
 }
 
-fn fog_texture(sim: &Sim) -> Texture2D {
+fn fog_texture(sim: &Sim, me: u8) -> Texture2D {
     let side = usize::from(MAP_SIDE);
     let mut img = Image::gen_image_color(side as u16, side as u16, BLACK);
     for y in 0..MAP_SIDE {
         for x in 0..MAP_SIDE {
-            let a = if sim.is_visible(ME, x, y) {
+            let a = if sim.is_visible(me, x, y) {
                 0
-            } else if sim.is_explored(ME, x, y) {
+            } else if sim.is_explored(me, x, y) {
                 110
             } else {
                 255
@@ -100,10 +105,10 @@ fn world_of_mouse(ui: &Ui) -> Vec2 {
     vec2(mx, my) / TILE_PX + ui.cam
 }
 
-fn own_unit_at(sim: &Sim, w: Vec2) -> Option<SlotId> {
+fn own_unit_at(sim: &Sim, me: u8, w: Vec2) -> Option<SlotId> {
     let mut best: Option<(f32, SlotId)> = None;
     for (id, _, pl, pos) in sim.units_render() {
-        if pl != ME {
+        if pl != me {
             continue;
         }
         let d = (fxv(pos) - w).length();
@@ -114,14 +119,14 @@ fn own_unit_at(sim: &Sim, w: Vec2) -> Option<SlotId> {
     best.map(|(_, id)| id)
 }
 
-fn enemy_at(sim: &Sim, data: &GameData, w: Vec2) -> Option<CombatTarget> {
+fn enemy_at(sim: &Sim, data: &GameData, me: u8, w: Vec2) -> Option<CombatTarget> {
     let mut best: Option<(f32, CombatTarget)> = None;
     for (id, _, pl, pos) in sim.units_render() {
-        if pl == ME {
+        if pl == me {
             continue;
         }
         let (tx, ty) = tile_of(pos);
-        if !sim.is_visible(ME, tx, ty) {
+        if !sim.is_visible(me, tx, ty) {
             continue;
         }
         let d = (fxv(pos) - w).length();
@@ -131,7 +136,7 @@ fn enemy_at(sim: &Sim, data: &GameData, w: Vec2) -> Option<CombatTarget> {
     }
     if best.is_none() {
         for (id, bt, pl, a, _) in sim.buildings_render() {
-            if pl == ME || !sim.is_explored(ME, a.x, a.y) {
+            if pl == me || !sim.is_explored(me, a.x, a.y) {
                 continue;
             }
             let fp = data.building(bt).footprint;
@@ -147,9 +152,9 @@ fn enemy_at(sim: &Sim, data: &GameData, w: Vec2) -> Option<CombatTarget> {
     best.map(|(_, t)| t)
 }
 
-fn own_building_at(sim: &Sim, data: &GameData, w: Vec2) -> Option<SlotId> {
+fn own_building_at(sim: &Sim, data: &GameData, me: u8, w: Vec2) -> Option<SlotId> {
     for (id, bt, pl, a, _) in sim.buildings_render() {
-        if pl != ME {
+        if pl != me {
             continue;
         }
         let fp = data.building(bt).footprint;
@@ -175,18 +180,259 @@ fn selected_villagers(sim: &Sim, ui: &Ui) -> Vec<SlotId> {
         .collect()
 }
 
+enum Opponent {
+    Bot(Box<Bot>),
+    Remote(Box<Remote>),
+}
+
+struct Remote {
+    session: Session<WsTransport<net::Socket>>,
+    consulted_turn: Option<u32>,
+    queued_ticks: VecDeque<Vec<PlayerCommand>>,
+    fault: Option<String>,
+    waiting: bool,
+}
+
+impl Remote {
+    /// Tries to advance the sim one tick through the session. Returns false
+    /// when blocked (waiting on the peer, or faulted) — the caller stops
+    /// consuming its tick budget.
+    fn advance(
+        &mut self,
+        sim: &mut Sim,
+        pending: &mut Vec<PlayerCommand>,
+        prev: &mut std::collections::BTreeMap<u32, Vec2Fx>,
+    ) -> bool {
+        self.session.pump();
+        self.collect_events();
+        if self.fault.is_some() {
+            self.waiting = false;
+            return false;
+        }
+        let pt = self.session.next_turn();
+        if self.consulted_turn != Some(pt) {
+            self.consulted_turn = Some(pt);
+            let cmds = std::mem::take(pending);
+            if !cmds.is_empty() && !self.session.submit_local(&encode_batch(&cmds)) {
+                self.fault = Some("local command overflow".to_string());
+                return false;
+            }
+        }
+        if self.queued_ticks.is_empty()
+            && let Some(step) = self.session.try_step()
+        {
+            match decode_step(&step) {
+                Ok(batch) => {
+                    self.queued_ticks.push_back(batch);
+                    for _ in 1..self.session.config().turn.ticks_per_turn {
+                        self.queued_ticks.push_back(Vec::new());
+                    }
+                }
+                Err(msg) => {
+                    self.fault = Some(msg);
+                    return false;
+                }
+            }
+        }
+        let Some(batch) = self.queued_ticks.pop_front() else {
+            self.collect_events();
+            self.waiting = true;
+            return false;
+        };
+        self.waiting = false;
+        *prev = sim
+            .units_render()
+            .map(|(id, _, _, p)| (id.index, p))
+            .collect();
+        sim.tick(&batch);
+        let t = sim.tick_count() - 1;
+        if t.is_multiple_of(self.session.config().turn.hash_period) {
+            self.session.report_hash(t, sim.state_hash());
+        }
+        true
+    }
+
+    fn collect_events(&mut self) {
+        for e in self.session.drain_events() {
+            match e {
+                Event::Desync { tick, ours, theirs } => {
+                    self.fault = Some(format!(
+                        "DESYNC at tick {tick}: {ours:016x} vs {theirs:016x}"
+                    ));
+                }
+                Event::PeerLeft { .. } => {
+                    self.fault = Some("opponent left the match".to_string());
+                }
+                Event::ProtocolViolation { reason } => {
+                    self.fault = Some(format!("protocol violation: {reason}"));
+                }
+                Event::VersionMismatch { .. } | Event::ConfigMismatch { .. } => {
+                    self.fault = Some("build mismatch between peers".to_string());
+                }
+                Event::Started { .. } | Event::Stalled { .. } => {}
+            }
+        }
+    }
+}
+
+/// Merges a turn's per-player payloads into one deterministic batch,
+/// refusing payloads that speak for another player.
+fn decode_step(step: &lockstep::TurnInputs) -> Result<Vec<PlayerCommand>, String> {
+    let mut batch = Vec::new();
+    for (p, payload) in &step.inputs {
+        if payload.is_empty() {
+            continue;
+        }
+        let cmds =
+            decode_batch(payload).map_err(|e| format!("bad payload from player {p}: {e:?}"))?;
+        if cmds.iter().any(|c| c.player != *p) {
+            return Err(format!("player {p} issued commands for someone else"));
+        }
+        batch.extend(cmds);
+    }
+    Ok(batch)
+}
+
+fn room_config() -> Option<(String, String)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        let room = args
+            .iter()
+            .position(|a| a == "--room")
+            .and_then(|i| args.get(i + 1))?
+            .clone();
+        let signal = args
+            .iter()
+            .position(|a| a == "--signal")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_SIGNAL.to_string());
+        Some((room, signal))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let search = net::location_search();
+        let mut room = None;
+        let mut signal = DEFAULT_SIGNAL.to_string();
+        for pair in search.trim_start_matches('?').split('&') {
+            if let Some(v) = pair.strip_prefix("room=") {
+                room = Some(v.to_string());
+            }
+            if let Some(v) = pair.strip_prefix("signal=") {
+                signal = v.to_string();
+            }
+        }
+        Some((room?, signal))
+    }
+}
+
+fn center_text(msg: &str, size: u16, color: Color, y: f32) {
+    let dims = measure_text(msg, None, size, 1.0);
+    draw_text(
+        msg,
+        (screen_width() - dims.width) / 2.0,
+        y,
+        f32::from(size),
+        color,
+    );
+}
+
+async fn error_screen(msg: String) -> ! {
+    loop {
+        clear_background(BLACK);
+        center_text(&msg, 32, RED, screen_height() / 2.0);
+        next_frame().await
+    }
+}
+
+async fn join_lobby(
+    room: &str,
+    signal: &str,
+) -> Result<(u8, u64, Session<WsTransport<net::Socket>>), String> {
+    let mut transport = net::connect(&format!("{signal}/{room}"));
+    loop {
+        transport.update();
+        if transport.is_dead() {
+            return Err(format!("could not join room \"{room}\" at {signal}"));
+        }
+        if transport.local_player().is_some() && transport.is_paired() {
+            break;
+        }
+        clear_background(BLACK);
+        center_text(
+            &format!("waiting for opponent — room \"{room}\""),
+            32,
+            WHITE,
+            screen_height() / 2.0,
+        );
+        next_frame().await;
+    }
+    let me = transport.local_player().unwrap();
+    let mut session = Session::new(
+        SessionConfig {
+            local_player: me,
+            n_players: 2,
+            turn: TurnConfig::default(),
+            app_version: SIM_VERSION,
+            content_hash: data_hash(),
+        },
+        transport,
+    );
+    if me == 0 {
+        // Seed entropy lives outside the deterministic boundary: the host
+        // draws it once and the wire carries it to the guest.
+        let seed = (get_time() * 1e9) as u64 ^ 0x9E37_79B9_7F4A_7C15;
+        session.start_local(seed);
+    }
+    loop {
+        session.pump();
+        for e in session.drain_events() {
+            match e {
+                Event::VersionMismatch { .. } | Event::ConfigMismatch { .. } => {
+                    return Err("build mismatch — one side is stale".to_string());
+                }
+                Event::PeerLeft { .. } => return Err("opponent left the lobby".to_string()),
+                _ => {}
+            }
+        }
+        if let Some(seed) = session.seed() {
+            return Ok((me, seed, session));
+        }
+        clear_background(BLACK);
+        center_text("starting…", 32, WHITE, screen_height() / 2.0);
+        next_frame().await;
+    }
+}
+
 #[macroquad::main(window_conf)]
 async fn main() {
     let data = GameData::load();
-    let mut sim = Sim::new(SimConfig { seed: 20_260_709 });
-    let mut bot = Bot::new(1);
+    let (me, seed, mut opponent) = match room_config() {
+        Some((room, signal)) => match join_lobby(&room, &signal).await {
+            Ok((me, seed, session)) => (
+                me,
+                seed,
+                Opponent::Remote(Box::new(Remote {
+                    session,
+                    consulted_turn: None,
+                    queued_ticks: VecDeque::new(),
+                    fault: None,
+                    waiting: false,
+                })),
+            ),
+            Err(msg) => error_screen(msg).await,
+        },
+        None => (0, 20_260_709, Opponent::Bot(Box::new(Bot::new(1)))),
+    };
+    let mut sim = Sim::new(SimConfig { seed });
     let terrain_tex = terrain_texture(&sim);
-    let mut fog_tex = fog_texture(&sim);
+    let mut fog_tex = fog_texture(&sim, me);
     let mut fog_age = 0u32;
 
     let start = sim
         .buildings_render()
-        .find(|(_, bt, pl, _, _)| *bt == BuildingType::TownCenter && *pl == ME)
+        .find(|(_, bt, pl, _, _)| *bt == BuildingType::TownCenter && *pl == me)
         .map(|(_, _, _, a, _)| vec2(f32::from(a.x), f32::from(a.y)))
         .unwrap();
     let view_tiles = vec2(screen_width(), screen_height() - PANEL_H) / TILE_PX;
@@ -244,14 +490,14 @@ async fn main() {
                     && is_key_pressed(key)
                 {
                     ui.pending.push(PlayerCommand {
-                        player: ME,
+                        player: me,
                         kind: CommandKind::Train { building: b, unit },
                     });
                 }
             }
             if is_key_pressed(KeyCode::A) {
                 ui.pending.push(PlayerCommand {
-                    player: ME,
+                    player: me,
                     kind: CommandKind::AgeUp { building: b },
                 });
             }
@@ -278,7 +524,7 @@ async fn main() {
         }
         if is_key_pressed(KeyCode::S) {
             ui.pending.push(PlayerCommand {
-                player: ME,
+                player: me,
                 kind: CommandKind::Stop {
                     units: ui.selection.clone(),
                 },
@@ -313,7 +559,7 @@ async fn main() {
                 if let Some(bt) = ui.build_mode {
                     let anchor = (w.x.floor() as u16, w.y.floor() as u16);
                     ui.pending.push(PlayerCommand {
-                        player: ME,
+                        player: me,
                         kind: CommandKind::Build {
                             units: selected_villagers(&sim, &ui),
                             building: bt,
@@ -324,7 +570,7 @@ async fn main() {
                 } else if ui.attack_move_mode {
                     if !ui.selection.is_empty() {
                         ui.pending.push(PlayerCommand {
-                            player: ME,
+                            player: me,
                             kind: CommandKind::AttackMove {
                                 units: ui.selection.clone(),
                                 target: Vec2Fx::new(Fx::from_num(w.x), Fx::from_num(w.y)),
@@ -349,16 +595,16 @@ async fn main() {
                         .units_render()
                         .filter(|(_, _, pl, pos)| {
                             let p = fxv(*pos);
-                            *pl == ME && p.x >= a.x && p.x <= b.x && p.y >= a.y && p.y <= b.y
+                            *pl == me && p.x >= a.x && p.x <= b.x && p.y >= a.y && p.y <= b.y
                         })
                         .map(|(id, _, _, _)| id)
                         .collect();
                     ui.selected_building = None;
                 } else if in_world {
-                    if let Some(id) = own_unit_at(&sim, w) {
+                    if let Some(id) = own_unit_at(&sim, me, w) {
                         ui.selection = vec![id];
                         ui.selected_building = None;
-                    } else if let Some(b) = own_building_at(&sim, &data, w) {
+                    } else if let Some(b) = own_building_at(&sim, &data, me, w) {
                         ui.selected_building = Some(b);
                         ui.selection.clear();
                     } else {
@@ -372,14 +618,14 @@ async fn main() {
             ui.attack_move_mode = false;
             if let Some(b) = ui.selected_building {
                 ui.pending.push(PlayerCommand {
-                    player: ME,
+                    player: me,
                     kind: CommandKind::SetRally {
                         building: b,
                         target: Vec2Fx::new(Fx::from_num(w.x), Fx::from_num(w.y)),
                     },
                 });
             } else if !ui.selection.is_empty() {
-                let kind = if let Some(target) = enemy_at(&sim, &data, w) {
+                let kind = if let Some(target) = enemy_at(&sim, &data, me, w) {
                     CommandKind::Attack {
                         units: ui.selection.clone(),
                         target,
@@ -400,26 +646,35 @@ async fn main() {
                         }
                     }
                 };
-                ui.pending.push(PlayerCommand { player: ME, kind });
+                ui.pending.push(PlayerCommand { player: me, kind });
             }
         }
 
         // sim step
         acc = (acc + dt).min(MAX_PENDING_TIME);
         while acc >= TICK_DT {
-            prev = sim
-                .units_render()
-                .map(|(id, _, _, p)| (id.index, p))
-                .collect();
-            let mut batch = std::mem::take(&mut ui.pending);
-            batch.extend(bot.act(&sim));
-            sim.tick(&batch);
+            let ticked = match &mut opponent {
+                Opponent::Bot(bot) => {
+                    prev = sim
+                        .units_render()
+                        .map(|(id, _, _, p)| (id.index, p))
+                        .collect();
+                    let mut batch = std::mem::take(&mut ui.pending);
+                    batch.extend(bot.act(&sim));
+                    sim.tick(&batch);
+                    true
+                }
+                Opponent::Remote(r) => r.advance(&mut sim, &mut ui.pending, &mut prev),
+            };
+            if !ticked {
+                break;
+            }
             acc -= TICK_DT;
             fog_age += 1;
         }
         let alpha = acc / TICK_DT;
         if fog_age >= 5 {
-            fog_tex = fog_texture(&sim);
+            fog_tex = fog_texture(&sim, me);
             fog_age = 0;
         }
 
@@ -439,7 +694,7 @@ async fn main() {
         );
 
         for (id, bt, pl, a, hp) in sim.buildings_render() {
-            if !sim.is_explored(ME, a.x, a.y) {
+            if !sim.is_explored(me, a.x, a.y) {
                 continue;
             }
             let fp = data.building(bt).footprint;
@@ -470,7 +725,7 @@ async fn main() {
 
         for (id, ut, pl, pos) in sim.units_render() {
             let (tx, ty) = tile_of(pos);
-            if pl != ME && !sim.is_visible(ME, tx, ty) {
+            if pl != me && !sim.is_visible(me, tx, ty) {
                 continue;
             }
             let p0 = prev.get(&id.index).map(|p| fxv(*p)).unwrap_or(fxv(pos));
@@ -557,7 +812,7 @@ async fn main() {
         );
         for (_, _, pl, pos) in sim.units_render() {
             let (tx, ty) = tile_of(pos);
-            if pl == ME || sim.is_visible(ME, tx, ty) {
+            if pl == me || sim.is_visible(me, tx, ty) {
                 let p = fxv(pos);
                 draw_rectangle(
                     p.x * scale,
@@ -577,7 +832,7 @@ async fn main() {
             WHITE,
         );
 
-        let ps = sim.player(ME);
+        let ps = sim.player(me);
         let hud = format!(
             "food {}   wood {}   pop {}/{}   age {}",
             ps.food,
@@ -598,16 +853,24 @@ async fn main() {
         };
         draw_text(help, MINIMAP_PX + 16.0, view_h + 50.0, 18.0, GRAY);
         draw_text(
-            format!("tick {}", sim.tick_count()),
+            format!("tick {}   hash {:016x}", sim.tick_count(), sim.state_hash()),
             MINIMAP_PX + 16.0,
             view_h + 74.0,
             16.0,
             DARKGRAY,
         );
 
+        if let Opponent::Remote(r) = &opponent {
+            if let Some(msg) = &r.fault {
+                center_text(msg, 32, RED, view_h / 2.0 - 60.0);
+            } else if r.waiting {
+                center_text("waiting for opponent…", 22, GRAY, 30.0);
+            }
+        }
+
         if let Some(result) = sim.result() {
             let msg = match result {
-                MatchResult::Winner(p) if p == ME => "VICTORY",
+                MatchResult::Winner(p) if p == me => "VICTORY",
                 MatchResult::Winner(_) => "DEFEAT",
                 MatchResult::Draw => "DRAW",
             };

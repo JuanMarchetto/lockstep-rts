@@ -1,6 +1,17 @@
 [workspace]
 resolver = "3"
-members = ["fxmath", "pathing", "sim-data", "sim-core", "sim-runner", "client", "bots", "lockstep"]
+members = [
+    "fxmath",
+    "pathing",
+    "sim-data",
+    "sim-core",
+    "sim-runner",
+    "client",
+    "bots",
+    "lockstep",
+    "net",
+    "relay",
+]
 
 [workspace.package]
 version = "0.1.0"
