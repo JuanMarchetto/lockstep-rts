@@ -44,6 +44,7 @@ struct Ui {
     build_mode: Option<BuildingType>,
     attack_move_mode: bool,
     zoom: f32,
+    selected_resource: Option<(u16, u16)>,
     pending: Vec<PlayerCommand>,
 }
 
@@ -58,6 +59,7 @@ impl Ui {
             build_mode: None,
             attack_move_mode: false,
             zoom: 1.0,
+            selected_resource: None,
             pending: Vec::new(),
         }
     }
@@ -253,6 +255,18 @@ fn hover_label(sim: &Sim, data: &GameData, me: u8, w: Vec2) -> Option<String> {
             } else {
                 format!("{bt:?}")
             });
+        }
+    }
+    let (tx, ty) = (w.x.floor() as u16, w.y.floor() as u16);
+    if tx < MAP_SIDE && ty < MAP_SIDE && sim.is_explored(me, tx, ty) {
+        let left = sim.resource_at(tx, ty);
+        if left > 0 {
+            let name = match sim.terrain().tile(tx, ty) {
+                Tile::Forest => "Forest",
+                Tile::Berries => "Berries",
+                _ => return None,
+            };
+            return Some(format!("{name} ({left})"));
         }
     }
     None
@@ -643,6 +657,92 @@ fn decode_step(step: &lockstep::TurnInputs) -> Result<Vec<PlayerCommand>, String
     Ok(batch)
 }
 
+/// Three panel lines describing the current selection: what it is, its
+/// health, and what it is doing or holding.
+fn panel_info(sim: &Sim, data: &GameData, ui: &Ui) -> (String, String, String) {
+    if let Some(b) = ui.selected_building {
+        let Some((_, bt, ..)) = sim.buildings_render().find(|(id, ..)| *id == b) else {
+            return Default::default();
+        };
+        let hp = sim.building_hp(b).unwrap_or(0);
+        let l2 = format!("hp {hp}/{}", data.building(bt).hp);
+        let l3 = if sim.building_complete(b) == Some(false) {
+            "under construction".to_string()
+        } else if let Some(Some(t)) = sim.building_researching(b) {
+            format!("researching age II: {}s", t / TICK_RATE + 1)
+        } else {
+            match sim.building_queue(b) {
+                Some(q) if !q.is_empty() => {
+                    let (ut, t) = q[0];
+                    format!("training {ut:?} {}s   queue {}", t / TICK_RATE + 1, q.len())
+                }
+                _ => String::new(),
+            }
+        };
+        return (format!("{bt:?}"), l2, l3);
+    }
+    if let Some((tx, ty)) = ui.selected_resource {
+        let left = sim.resource_at(tx, ty);
+        let (name, kind) = match sim.terrain().tile(tx, ty) {
+            Tile::Forest => ("Forest", "wood"),
+            Tile::Berries => ("Berries", "food"),
+            _ => return Default::default(),
+        };
+        return (
+            name.to_string(),
+            format!("{left} {kind} left"),
+            String::new(),
+        );
+    }
+    let live: Vec<_> = ui
+        .selection
+        .iter()
+        .filter_map(|id| {
+            sim.units_render()
+                .find(|(uid, ..)| uid == id)
+                .map(|(_, ut, ..)| (*id, ut))
+        })
+        .collect();
+    match live.as_slice() {
+        [] => Default::default(),
+        [(id, ut)] => {
+            let hp = sim.unit_hp(*id).unwrap_or(0);
+            let l2 = format!("hp {hp}/{}", data.unit(*ut).hp);
+            let carried = sim.unit_carried(*id).filter(|(_, n)| *n > 0);
+            let l3 = if let Some((kind, n)) = carried {
+                let k = match kind {
+                    sim_data::ResourceKind::Food => "food",
+                    sim_data::ResourceKind::Wood => "wood",
+                };
+                format!("carrying {n} {k}")
+            } else {
+                match sim.unit_task(*id) {
+                    Some(sim_core::sim::Task::Gather { .. }) => "gathering".to_string(),
+                    Some(sim_core::sim::Task::DropOff { .. }) => "returning".to_string(),
+                    Some(sim_core::sim::Task::Build { .. }) => "building".to_string(),
+                    _ if sim.unit_is_idle(*id) == Some(true) => "idle".to_string(),
+                    _ => String::new(),
+                }
+            };
+            (format!("{ut:?}"), l2, l3)
+        }
+        many => {
+            let mut counts = [0usize; sim_data::N_UNIT_TYPES];
+            for (_, ut) in many {
+                counts[usize::from(ut.as_u8())] += 1;
+            }
+            let comp = sim_data::UNIT_TYPES
+                .iter()
+                .zip(counts)
+                .filter(|(_, n)| *n > 0)
+                .map(|(ut, n)| format!("{n} {ut:?}"))
+                .collect::<Vec<_>>()
+                .join("  ");
+            (format!("{} units", many.len()), comp, String::new())
+        }
+    }
+}
+
 fn room_config() -> Option<(String, String)> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -964,7 +1064,9 @@ async fn main() {
                         .map(|(id, _, _, _)| id)
                         .collect();
                     ui.selected_building = None;
+                    ui.selected_resource = None;
                 } else if in_world {
+                    ui.selected_resource = None;
                     if let Some(id) = own_unit_at(&sim, me, w) {
                         ui.selection = vec![id];
                         ui.selected_building = None;
@@ -974,6 +1076,14 @@ async fn main() {
                     } else {
                         ui.selection.clear();
                         ui.selected_building = None;
+                        let (tx, ty) = (w.x.floor() as u16, w.y.floor() as u16);
+                        if tx < MAP_SIDE
+                            && ty < MAP_SIDE
+                            && sim.is_explored(me, tx, ty)
+                            && sim.resource_at(tx, ty) > 0
+                        {
+                            ui.selected_resource = Some((tx, ty));
+                        }
                     }
                 }
             }
@@ -1100,10 +1210,18 @@ async fn main() {
             }
             let p0 = prev.get(&id.index).map(|p| fxv(*p)).unwrap_or(fxv(pos));
             let p = p0.lerp(fxv(pos), alpha) * tile_px - cam_px;
+            let uz = ui.zoom * 1.3;
             if ui.selection.contains(&id) {
-                draw_circle_lines(p.x, p.y, unit_radius(ut) * ui.zoom + 2.0, 1.5, WHITE);
+                draw_circle_lines(p.x, p.y, unit_radius(ut) * uz + 2.0, 1.5, WHITE);
             }
-            unit_marker(ut, p, PLAYER_COLORS[usize::from(pl)], ui.zoom);
+            // Ground shadow: lifts the figure off any terrain color.
+            draw_circle(
+                p.x,
+                p.y + 1.0 * uz,
+                unit_radius(ut) * uz * 0.9,
+                Color::from_rgba(8, 8, 10, 130),
+            );
+            unit_marker(ut, p, PLAYER_COLORS[usize::from(pl)], uz);
             let base_hp = data.unit(ut).hp;
             if let Some(hp) = sim.unit_hp(id)
                 && hp < base_hp
@@ -1113,6 +1231,17 @@ async fn main() {
                 draw_rectangle(p.x - bw / 2.0, by, bw, 1.5, DARKGRAY);
                 draw_rectangle(p.x - bw / 2.0, by, bw * frac, 1.5, GREEN);
             }
+        }
+
+        if let Some((tx, ty)) = ui.selected_resource {
+            draw_rectangle_lines(
+                f32::from(tx) * tile_px - cam_px.x,
+                f32::from(ty) * tile_px - cam_px.y,
+                tile_px,
+                tile_px,
+                1.5,
+                WHITE,
+            );
         }
 
         draw_texture_ex(
@@ -1247,36 +1376,20 @@ async fn main() {
             ps.age
         );
         draw_text(hud, MINIMAP_PX + 16.0, view_h + 24.0, 22.0, WHITE);
-        let sel_text = if let Some(b) = ui.selected_building {
-            sim.buildings_render()
-                .find(|(id, ..)| *id == b)
-                .map(|(_, bt, ..)| format!("{bt:?}"))
-                .unwrap_or_default()
-        } else if ui.selection.is_empty() {
-            String::new()
-        } else {
-            let mut counts = [0usize; sim_data::N_UNIT_TYPES];
-            for (uid, ut, ..) in sim.units_render() {
-                if ui.selection.contains(&uid) {
-                    counts[usize::from(ut.as_u8())] += 1;
-                }
-            }
-            sim_data::UNIT_TYPES
-                .iter()
-                .zip(counts)
-                .filter(|(_, n)| *n > 0)
-                .map(|(ut, n)| format!("{n} {ut:?}"))
-                .collect::<Vec<_>>()
-                .join("  ")
-        };
-        if !sel_text.is_empty() {
-            draw_text(
-                &sel_text,
-                MINIMAP_PX + 460.0,
-                view_h + 24.0,
-                18.0,
-                LIGHTGRAY,
+        let (title, info1, info2) = panel_info(&sim, &data, &ui);
+        if !title.is_empty() {
+            let x0 = screen_width() - 320.0;
+            draw_line(
+                x0 - 14.0,
+                view_h + 10.0,
+                x0 - 14.0,
+                view_h + 78.0,
+                1.0,
+                DARKGRAY,
             );
+            draw_text(&title, x0, view_h + 26.0, 20.0, WHITE);
+            draw_text(&info1, x0, view_h + 48.0, 17.0, LIGHTGRAY);
+            draw_text(&info2, x0, view_h + 68.0, 17.0, LIGHTGRAY);
         }
         let help = if ui.selected_building.is_some() {
             "Q/W/E/R train   A age up   right-click rally"
