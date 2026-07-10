@@ -11,7 +11,7 @@ use crate::store::{SlotId, Slots};
 use crate::terrain::{MAP_SIDE, TerrainGrid, Tile, TilePos};
 
 pub const TICK_RATE: u32 = 20;
-pub const SIM_VERSION: u16 = 13;
+pub const SIM_VERSION: u16 = 14;
 pub const N_PLAYERS: usize = 2;
 
 const ARRIVE_RAW: i32 = 1 << 14;
@@ -3196,6 +3196,27 @@ mod tests {
             GameData::load().rules.farm_food as u16,
             "completion must seed the farm's food"
         );
+    }
+
+    #[test]
+    fn a_wall_blocks_the_grid_unlike_a_walkable_farm() {
+        let mut s = sim();
+        let a = grass_anchor_near_tc(&s);
+        let builders: Vec<SlotId> = s.live_unit_ids(0).into_iter().take(2).collect();
+        s.tick(&[build_cmd(0, builders, BuildingType::Wall, (a.x, a.y))]);
+        assert!(
+            s.nav_blocked(a.x, a.y),
+            "a wall site blocks the grid immediately, unlike a walkable farm"
+        );
+        let wall = *s.live_building_ids(0).last().unwrap();
+        for _ in 0..2500 {
+            s.tick(&[]);
+            if s.building_complete(wall) == Some(true) {
+                break;
+            }
+        }
+        assert_eq!(s.building_complete(wall), Some(true), "the wall completes");
+        assert!(s.nav_blocked(a.x, a.y), "a completed wall still blocks");
     }
 
     #[test]

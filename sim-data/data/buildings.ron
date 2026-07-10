@@ -48,4 +48,11 @@
         attack: 0, attack_range_raw: 0, attack_cooldown: 0, los: 1,
         garrison_capacity: 0, garrison_range_raw: 0, garrison_cooldown: 0,
     ),
+    Wall: (
+        cost_wood: 5, build_time: 120, hp: 300, footprint: (1, 1), pop_provided: 0,
+        armor_melee: 4, armor_pierce: 6, age: 1,
+        drop_off: [], trains: [],
+        attack: 0, attack_range_raw: 0, attack_cooldown: 0, los: 2,
+        garrison_capacity: 0, garrison_range_raw: 0, garrison_cooldown: 0,
+    ),
 }

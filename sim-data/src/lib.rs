@@ -10,7 +10,7 @@ pub const BUILDINGS_RON: &str = include_str!("../data/buildings.ron");
 pub const GAME_RON: &str = include_str!("../data/game.ron");
 
 pub const N_UNIT_TYPES: usize = 7;
-pub const N_BUILDING_TYPES: usize = 7;
+pub const N_BUILDING_TYPES: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize)]
 pub enum UnitType {
@@ -48,6 +48,7 @@ pub enum BuildingType {
     Tower,
     Mill,
     Farm,
+    Wall,
 }
 
 pub const BUILDING_TYPES: [BuildingType; N_BUILDING_TYPES] = [
@@ -58,6 +59,7 @@ pub const BUILDING_TYPES: [BuildingType; N_BUILDING_TYPES] = [
     BuildingType::Tower,
     BuildingType::Mill,
     BuildingType::Farm,
+    BuildingType::Wall,
 ];
 
 impl BuildingType {

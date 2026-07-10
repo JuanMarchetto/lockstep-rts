@@ -226,6 +226,26 @@ fn building_glyph(bt: BuildingType, px: Vec2, size: Vec2, z: f32) {
             }
             draw_circle(c.x, c.y, 2.2 * z, dark);
         }
+        BuildingType::Wall => {
+            draw_rectangle(
+                px.x + 1.0 * z,
+                px.y + 1.0 * z,
+                size.x - 2.0 * z,
+                size.y - 2.0 * z,
+                dark,
+            );
+            for k in 1..3 {
+                let y = px.y + size.y * (k as f32 / 3.0);
+                draw_line(
+                    px.x + 1.0 * z,
+                    y,
+                    px.x + size.x - 1.0 * z,
+                    y,
+                    0.8 * z,
+                    light,
+                );
+            }
+        }
     }
 }
 
@@ -760,6 +780,7 @@ fn panel_buttons(sim: &Sim, data: &GameData, me: u8, ui: &Ui) -> Vec<PanelButton
                 (BuildingType::ArcheryRange, 'R'),
                 (BuildingType::Tower, 'T'),
                 (BuildingType::Farm, 'F'),
+                (BuildingType::Wall, 'G'),
             ];
             for (bt, key) in builds {
                 let st = data.building(bt);
@@ -1189,6 +1210,7 @@ async fn main() {
                 (KeyCode::R, BuildingType::ArcheryRange),
                 (KeyCode::T, BuildingType::Tower),
                 (KeyCode::F, BuildingType::Farm),
+                (KeyCode::G, BuildingType::Wall),
             ] {
                 if is_key_pressed(key) {
                     ui.build_mode = Some(bt);
