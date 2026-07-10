@@ -43,6 +43,7 @@ struct Ui {
     drag_start: Option<Vec2>,
     build_mode: Option<BuildingType>,
     attack_move_mode: bool,
+    zoom: f32,
     pending: Vec<PlayerCommand>,
 }
 
@@ -56,6 +57,7 @@ impl Ui {
             drag_start: None,
             build_mode: None,
             attack_move_mode: false,
+            zoom: 1.0,
             pending: Vec::new(),
         }
     }
@@ -132,43 +134,49 @@ fn terrain_texture(sim: &Sim) -> Texture2D {
 }
 
 /// One identifying mark per building type, drawn over the base rectangle.
-fn building_glyph(bt: BuildingType, px: Vec2, size: Vec2) {
+fn building_glyph(bt: BuildingType, px: Vec2, size: Vec2, z: f32) {
     let dark = Color::from_rgba(24, 22, 20, 220);
     let light = Color::from_rgba(245, 240, 225, 235);
     let c = px + size / 2.0;
     match bt {
         BuildingType::TownCenter => {
             draw_triangle(
-                vec2(px.x + 2.0, c.y - 2.0),
-                vec2(px.x + size.x - 2.0, c.y - 2.0),
-                vec2(c.x, px.y + 2.0),
+                vec2(px.x + 2.0 * z, c.y - 2.0 * z),
+                vec2(px.x + size.x - 2.0 * z, c.y - 2.0 * z),
+                vec2(c.x, px.y + 2.0 * z),
                 dark,
             );
-            draw_rectangle(c.x - 3.0, px.y + size.y - 9.0, 6.0, 8.0, dark);
+            draw_rectangle(
+                c.x - 3.0 * z,
+                px.y + size.y - 9.0 * z,
+                6.0 * z,
+                8.0 * z,
+                dark,
+            );
         }
         BuildingType::House => {
             draw_triangle(
-                vec2(px.x + 1.5, c.y + 2.0),
-                vec2(px.x + size.x - 1.5, c.y + 2.0),
-                vec2(c.x, px.y + 1.5),
+                vec2(px.x + 1.5 * z, c.y + 2.0 * z),
+                vec2(px.x + size.x - 1.5 * z, c.y + 2.0 * z),
+                vec2(c.x, px.y + 1.5 * z),
                 dark,
             );
         }
         BuildingType::Barracks => {
             draw_line(
-                px.x + 4.0,
-                px.y + size.y - 5.0,
-                px.x + size.x - 5.0,
-                px.y + 4.0,
-                2.5,
+                px.x + 4.0 * z,
+                px.y + size.y - 5.0 * z,
+                px.x + size.x - 5.0 * z,
+                px.y + 4.0 * z,
+                2.5 * z,
                 light,
             );
             draw_line(
-                px.x + 4.0,
-                px.y + 4.0,
-                px.x + size.x - 5.0,
-                px.y + size.y - 5.0,
-                2.5,
+                px.x + 4.0 * z,
+                px.y + 4.0 * z,
+                px.x + size.x - 5.0 * z,
+                px.y + size.y - 5.0 * z,
+                2.5 * z,
                 dark,
             );
         }
@@ -179,51 +187,226 @@ fn building_glyph(bt: BuildingType, px: Vec2, size: Vec2) {
         }
         BuildingType::Tower => {
             for i in 0..3 {
-                let bx = px.x + 2.0 + i as f32 * (size.x - 7.0) / 2.0;
-                draw_rectangle(bx, px.y + 1.5, 3.0, 3.5, dark);
+                let bx = px.x + 2.0 * z + i as f32 * (size.x - 7.0 * z) / 2.0;
+                draw_rectangle(bx, px.y + 1.5 * z, 3.0 * z, 3.5 * z, dark);
             }
             draw_rectangle_lines(
-                px.x + 3.0,
-                px.y + 6.5,
-                size.x - 6.0,
-                size.y - 8.5,
-                1.5,
+                px.x + 3.0 * z,
+                px.y + 6.5 * z,
+                size.x - 6.0 * z,
+                size.y - 8.5 * z,
+                1.5 * z,
                 dark,
             );
         }
         BuildingType::Mill => {
             let r = size.x * 0.42;
+            // Turning sails: the one animation in the scene, and it says
+            // "this building processes something".
+            let spin = get_time() as f32 * 0.9;
             for k in 0..4 {
-                let a = std::f32::consts::FRAC_PI_4 + k as f32 * std::f32::consts::FRAC_PI_2;
-                draw_line(c.x, c.y, c.x + a.cos() * r, c.y + a.sin() * r, 2.5, light);
+                let a = spin + k as f32 * std::f32::consts::FRAC_PI_2;
+                draw_line(
+                    c.x,
+                    c.y,
+                    c.x + a.cos() * r,
+                    c.y + a.sin() * r,
+                    2.5 * z,
+                    light,
+                );
             }
-            draw_circle(c.x, c.y, 2.2, dark);
+            draw_circle(c.x, c.y, 2.2 * z, dark);
         }
     }
 }
 
-/// One silhouette per unit type: circle villager, ring scout, square militia,
-/// triangle spearman, diamond archer, pentagon cavalry, slab ram.
-fn unit_marker(ut: UnitType, p: Vec2, color: Color) {
+/// What the cursor is over, for the tooltip: visible units first (they sit
+/// on top), then explored buildings.
+fn hover_label(sim: &Sim, data: &GameData, me: u8, w: Vec2) -> Option<String> {
+    let mut best: Option<(f32, UnitType)> = None;
+    for (_, ut, pl, pos) in sim.units_render() {
+        let (tx, ty) = tile_of(pos);
+        if pl != me && !sim.is_visible(me, tx, ty) {
+            continue;
+        }
+        let d = (fxv(pos) - w).length();
+        if d < 0.9 && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, ut));
+        }
+    }
+    if let Some((_, ut)) = best {
+        return Some(format!("{ut:?}"));
+    }
+    for (id, bt, _, a, _) in sim.buildings_render() {
+        if !sim.is_explored(me, a.x, a.y) {
+            continue;
+        }
+        let fp = data.building(bt).footprint;
+        if w.x >= f32::from(a.x)
+            && w.x < f32::from(a.x + fp.0)
+            && w.y >= f32::from(a.y)
+            && w.y < f32::from(a.y + fp.1)
+        {
+            let site = sim.building_complete(id) == Some(false);
+            return Some(if site {
+                format!("{bt:?} (building)")
+            } else {
+                format!("{bt:?}")
+            });
+        }
+    }
+    None
+}
+
+const STEEL: Color = Color::new(0.88, 0.90, 0.93, 1.0);
+const WOOD: Color = Color::new(0.55, 0.39, 0.21, 1.0);
+
+/// Mounted units: capsule body, neck, head, legs. The rider (darker) is
+/// what separates cavalry from a scout at a glance.
+fn horse(p: Vec2, s: f32, color: Color, rider: bool) {
+    draw_circle(p.x - 2.0 * s, p.y + 0.4 * s, 2.2 * s, color);
+    draw_circle(p.x + 1.4 * s, p.y + 0.4 * s, 2.2 * s, color);
+    draw_rectangle(p.x - 2.0 * s, p.y - 1.8 * s, 3.4 * s, 4.4 * s, color);
+    draw_line(
+        p.x + 2.2 * s,
+        p.y - 0.4 * s,
+        p.x + 3.9 * s,
+        p.y - 3.0 * s,
+        1.8 * s,
+        color,
+    );
+    draw_circle(p.x + 4.2 * s, p.y - 3.2 * s, 1.3 * s, color);
+    draw_line(
+        p.x - 2.8 * s,
+        p.y + 1.8 * s,
+        p.x - 2.8 * s,
+        p.y + 3.8 * s,
+        1.1 * s,
+        color,
+    );
+    draw_line(
+        p.x + 2.2 * s,
+        p.y + 1.8 * s,
+        p.x + 2.2 * s,
+        p.y + 3.8 * s,
+        1.1 * s,
+        color,
+    );
+    if rider {
+        let dark = Color::new(color.r * 0.45, color.g * 0.45, color.b * 0.45, 1.0);
+        draw_circle(p.x - 0.6 * s, p.y - 3.2 * s, 1.7 * s, dark);
+    }
+}
+
+/// Every unit carries the tool of its trade: pick, sword and shield, spear,
+/// bow, mount, battering log.
+fn unit_marker(ut: UnitType, p: Vec2, color: Color, z: f32) {
     match ut {
         UnitType::Villager => {
-            draw_circle(p.x, p.y, 2.6, color);
-            draw_circle(p.x, p.y, 1.2, DARKBROWN);
+            draw_circle(p.x, p.y, 2.8 * z, color);
+            draw_line(
+                p.x + 0.4 * z,
+                p.y + 2.2 * z,
+                p.x + 3.6 * z,
+                p.y - 3.0 * z,
+                1.2 * z,
+                WOOD,
+            );
+            draw_line(
+                p.x + 2.4 * z,
+                p.y - 3.6 * z,
+                p.x + 5.0 * z,
+                p.y - 1.8 * z,
+                1.6 * z,
+                STEEL,
+            );
         }
-        UnitType::Scout => draw_circle_lines(p.x, p.y, 3.0, 1.8, color),
-        UnitType::Militia => draw_rectangle(p.x - 2.8, p.y - 2.8, 5.6, 5.6, color),
-        UnitType::Spearman => draw_poly(p.x, p.y, 3, 4.2, -90.0, color),
-        UnitType::Archer => draw_poly(p.x, p.y, 4, 3.9, 0.0, color),
-        UnitType::Cavalry => draw_poly(p.x, p.y, 5, 4.4, -90.0, color),
-        UnitType::Ram => draw_rectangle(p.x - 4.5, p.y - 2.5, 9.0, 5.0, color),
+        UnitType::Scout => horse(p, 0.85 * z, color, false),
+        UnitType::Militia => {
+            draw_rectangle(p.x - 3.0 * z, p.y - 2.6 * z, 5.2 * z, 5.2 * z, color);
+            draw_line(
+                p.x + 0.8 * z,
+                p.y + 2.4 * z,
+                p.x + 4.6 * z,
+                p.y - 4.2 * z,
+                1.4 * z,
+                STEEL,
+            );
+            draw_line(
+                p.x + 1.2 * z,
+                p.y - 2.2 * z,
+                p.x + 3.8 * z,
+                p.y - 0.4 * z,
+                1.2 * z,
+                WOOD,
+            );
+        }
+        UnitType::Spearman => {
+            draw_circle(p.x - 0.5 * z, p.y + 0.5 * z, 2.6 * z, color);
+            draw_line(
+                p.x - 3.8 * z,
+                p.y + 4.2 * z,
+                p.x + 4.0 * z,
+                p.y - 3.6 * z,
+                1.2 * z,
+                WOOD,
+            );
+            draw_poly(p.x + 4.6 * z, p.y - 4.2 * z, 3, 1.9 * z, -45.0, STEEL);
+        }
+        UnitType::Archer => {
+            draw_circle(p.x - 0.8 * z, p.y, 2.6 * z, color);
+            let r = 4.6 * z;
+            let mut prev: Option<Vec2> = None;
+            for k in 0..=4 {
+                let a = (-58.0_f32 + k as f32 * 29.0).to_radians();
+                let q = vec2(p.x + a.cos() * r, p.y + a.sin() * r);
+                if let Some(pr) = prev {
+                    draw_line(pr.x, pr.y, q.x, q.y, 1.3 * z, WOOD);
+                }
+                prev = Some(q);
+            }
+            let a0 = (-58.0_f32).to_radians();
+            let a1 = (58.0_f32).to_radians();
+            draw_line(
+                p.x + a0.cos() * r,
+                p.y + a0.sin() * r,
+                p.x + a1.cos() * r,
+                p.y + a1.sin() * r,
+                0.8 * z,
+                STEEL,
+            );
+        }
+        UnitType::Cavalry => horse(p, 1.15 * z, color, true),
+        UnitType::Ram => {
+            draw_rectangle(p.x - 5.0 * z, p.y - 1.2 * z, 10.0 * z, 2.6 * z, WOOD);
+            draw_circle(p.x + 5.0 * z, p.y + 0.1 * z, 1.5 * z, STEEL);
+            draw_line(
+                p.x - 4.2 * z,
+                p.y + 1.4 * z,
+                p.x - 1.2 * z,
+                p.y - 4.2 * z,
+                1.3 * z,
+                color,
+            );
+            draw_line(
+                p.x - 1.2 * z,
+                p.y - 4.2 * z,
+                p.x + 1.8 * z,
+                p.y + 1.4 * z,
+                1.3 * z,
+                color,
+            );
+        }
     }
 }
 
 fn unit_radius(ut: UnitType) -> f32 {
     match ut {
-        UnitType::Ram => 5.0,
-        UnitType::Cavalry => 4.4,
-        _ => 3.2,
+        UnitType::Ram => 5.5,
+        UnitType::Cavalry => 5.5,
+        UnitType::Scout => 4.5,
+        UnitType::Archer | UnitType::Spearman => 4.0,
+        _ => 3.4,
     }
 }
 
@@ -249,7 +432,7 @@ fn fog_texture(sim: &Sim, me: u8) -> Texture2D {
 
 fn world_of_mouse(ui: &Ui) -> Vec2 {
     let (mx, my) = mouse_position();
-    vec2(mx, my) / TILE_PX + ui.cam
+    vec2(mx, my) / (TILE_PX * ui.zoom) + ui.cam
 }
 
 fn own_unit_at(sim: &Sim, me: u8, w: Vec2) -> Option<SlotId> {
@@ -617,7 +800,20 @@ async fn main() {
     loop {
         let dt = get_frame_time();
         let view_h = screen_height() - PANEL_H;
-        let view_tiles = vec2(screen_width(), view_h) / TILE_PX;
+        let mouse = mouse_position();
+        let in_minimap = mouse.0 < MINIMAP_PX && mouse.1 > view_h;
+        let in_world = mouse.1 < view_h;
+
+        // wheel zoom anchored on the cursor
+        let (_, wheel) = mouse_wheel();
+        if in_world && wheel != 0.0 {
+            let anchor = vec2(mouse.0, mouse.1) / (TILE_PX * ui.zoom) + ui.cam;
+            let factor = if wheel > 0.0 { 1.15 } else { 1.0 / 1.15 };
+            ui.zoom = (ui.zoom * factor).clamp(1.0, 3.0);
+            ui.cam = anchor - vec2(mouse.0, mouse.1) / (TILE_PX * ui.zoom);
+        }
+        let tile_px = TILE_PX * ui.zoom;
+        let view_tiles = vec2(screen_width(), view_h) / tile_px;
 
         // camera pan
         let mut pan = vec2(0.0, 0.0);
@@ -633,15 +829,12 @@ async fn main() {
         if is_key_down(KeyCode::Down) {
             pan.y += 1.0;
         }
-        ui.cam += pan * CAM_SPEED * dt / TILE_PX;
+        ui.cam += pan * CAM_SPEED * dt / tile_px;
         ui.cam = ui.cam.clamp(
             vec2(0.0, 0.0),
             vec2(f32::from(MAP_SIDE), f32::from(MAP_SIDE)) - view_tiles,
         );
 
-        let mouse = mouse_position();
-        let in_minimap = mouse.0 < MINIMAP_PX && mouse.1 > view_h;
-        let in_world = mouse.1 < view_h;
         let w = world_of_mouse(&ui);
 
         // hotkeys
@@ -760,8 +953,8 @@ async fn main() {
             {
                 let end_px = vec2(mouse.0, mouse.1);
                 if (end_px - start_px).length() > 6.0 {
-                    let a = start_px.min(end_px) / TILE_PX + ui.cam;
-                    let b = start_px.max(end_px) / TILE_PX + ui.cam;
+                    let a = start_px.min(end_px) / tile_px + ui.cam;
+                    let b = start_px.max(end_px) / tile_px + ui.cam;
                     ui.selection = sim
                         .units_render()
                         .filter(|(_, _, pl, pos)| {
@@ -856,8 +1049,8 @@ async fn main() {
 
         // ---- render ----
         clear_background(BLACK);
-        let cam_px = ui.cam * TILE_PX;
-        let map_px = f32::from(MAP_SIDE) * TILE_PX;
+        let cam_px = ui.cam * tile_px;
+        let map_px = f32::from(MAP_SIDE) * tile_px;
         draw_texture_ex(
             &terrain_tex,
             -cam_px.x,
@@ -874,15 +1067,15 @@ async fn main() {
                 continue;
             }
             let fp = data.building(bt).footprint;
-            let px = vec2(f32::from(a.x), f32::from(a.y)) * TILE_PX - cam_px;
-            let size = vec2(f32::from(fp.0), f32::from(fp.1)) * TILE_PX;
+            let px = vec2(f32::from(a.x), f32::from(a.y)) * tile_px - cam_px;
+            let size = vec2(f32::from(fp.0), f32::from(fp.1)) * tile_px;
             let mut color = PLAYER_COLORS[usize::from(pl)];
             if sim.building_complete(id) == Some(false) {
                 color.a = 0.5;
             }
             draw_rectangle(px.x, px.y, size.x, size.y, color);
             draw_rectangle_lines(px.x, px.y, size.x, size.y, 2.0, DARKGRAY);
-            building_glyph(bt, px, size);
+            building_glyph(bt, px, size, ui.zoom);
             let max_hp = data.building(bt).hp;
             if hp < max_hp {
                 let frac = hp as f32 / max_hp as f32;
@@ -906,18 +1099,19 @@ async fn main() {
                 continue;
             }
             let p0 = prev.get(&id.index).map(|p| fxv(*p)).unwrap_or(fxv(pos));
-            let p = p0.lerp(fxv(pos), alpha) * TILE_PX - cam_px;
+            let p = p0.lerp(fxv(pos), alpha) * tile_px - cam_px;
             if ui.selection.contains(&id) {
-                draw_circle_lines(p.x, p.y, unit_radius(ut) + 2.0, 1.5, WHITE);
+                draw_circle_lines(p.x, p.y, unit_radius(ut) * ui.zoom + 2.0, 1.5, WHITE);
             }
-            unit_marker(ut, p, PLAYER_COLORS[usize::from(pl)]);
+            unit_marker(ut, p, PLAYER_COLORS[usize::from(pl)], ui.zoom);
             let base_hp = data.unit(ut).hp;
             if let Some(hp) = sim.unit_hp(id)
                 && hp < base_hp
             {
                 let frac = hp as f32 / base_hp as f32;
-                draw_rectangle(p.x - 4.0, p.y - 7.5, 8.0, 1.5, DARKGRAY);
-                draw_rectangle(p.x - 4.0, p.y - 7.5, 8.0 * frac, 1.5, GREEN);
+                let (bw, by) = (8.0 * ui.zoom, p.y - 7.5 * ui.zoom);
+                draw_rectangle(p.x - bw / 2.0, by, bw, 1.5, DARKGRAY);
+                draw_rectangle(p.x - bw / 2.0, by, bw * frac, 1.5, GREEN);
             }
         }
 
@@ -946,15 +1140,15 @@ async fn main() {
                         && !sim.nav_blocked(x, y)
                 })
             });
-            let px = anchor * TILE_PX - cam_px;
-            let size = vec2(f32::from(fp.0), f32::from(fp.1)) * TILE_PX;
+            let px = anchor * tile_px - cam_px;
+            let size = vec2(f32::from(fp.0), f32::from(fp.1)) * tile_px;
             let color = if ok {
                 Color::from_rgba(80, 220, 80, 120)
             } else {
                 Color::from_rgba(220, 60, 60, 120)
             };
             draw_rectangle(px.x, px.y, size.x, size.y, color);
-            building_glyph(bt, px, size);
+            building_glyph(bt, px, size, ui.zoom);
         }
 
         // attack-move cursor
@@ -971,6 +1165,24 @@ async fn main() {
             let a = s.min(m);
             let sz = (s - m).abs();
             draw_rectangle_lines(a.x, a.y, sz.x, sz.y, 1.5, WHITE);
+        }
+
+        // hover tooltip
+        if in_world
+            && ui.build_mode.is_none()
+            && ui.drag_start.is_none()
+            && let Some(label) = hover_label(&sim, &data, me, w)
+        {
+            let dims = measure_text(&label, None, 16, 1.0);
+            let (tx, ty) = (mouse.0 + 14.0, mouse.1 - 10.0);
+            draw_rectangle(
+                tx - 3.0,
+                ty - 12.0,
+                dims.width + 6.0,
+                16.0,
+                Color::from_rgba(10, 10, 12, 210),
+            );
+            draw_text(&label, tx, ty, 16.0, WHITE);
         }
 
         // ---- panel ----
@@ -1073,7 +1285,7 @@ async fn main() {
         } else if !ui.selection.is_empty() {
             "right-click move/attack   A attack-move   S stop   ctrl+1-4 group"
         } else {
-            "left-click/drag select   1-4 recall group   arrows pan"
+            "left-click/drag select   1-4 recall group   arrows pan   wheel zoom"
         };
         draw_text(help, MINIMAP_PX + 16.0, view_h + 50.0, 18.0, GRAY);
         draw_text(
