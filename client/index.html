@@ -22,6 +22,11 @@
     <!-- Vendored from macroquad (MIT OR Apache-2.0): github.com/not-fl3/macroquad/blob/master/js/mq_js_bundle.js -->
     <script src="mq_js_bundle.js"></script>
     <script src="net_shim.js"></script>
-    <script>load("client.wasm");</script>
+    <script>
+        // Right-click is a game command; the browser menu must not open.
+        document.getElementById("glcanvas")
+            .addEventListener("contextmenu", (e) => e.preventDefault());
+        load("client.wasm");
+    </script>
 </body>
 </html>
