@@ -1,116 +1,600 @@
-use std::collections::BTreeMap;
-
+use bots::Bot;
 use macroquad::prelude::*;
-use sim_core::command::{CommandKind, PlayerCommand};
+use sim_core::command::{CombatTarget, CommandKind, PlayerCommand};
 use sim_core::fx::{Fx, Vec2Fx};
-use sim_core::sim::{Sim, SimConfig, TICK_RATE};
+use sim_core::sim::{MatchResult, Sim, SimConfig, TICK_RATE, tile_of};
+use sim_core::store::SlotId;
 use sim_core::terrain::{MAP_SIDE, Tile};
+use sim_data::{BuildingType, GameData, UnitType};
 
-const PX_PER_TILE: f32 = 5.0;
+const TILE_PX: f32 = 8.0;
 const TICK_DT: f32 = 1.0 / TICK_RATE as f32;
 const MAX_PENDING_TIME: f32 = 0.25;
+const CAM_SPEED: f32 = 480.0;
+const MINIMAP_PX: f32 = 160.0;
+const PANEL_H: f32 = 88.0;
+const ME: u8 = 0;
 
 const PLAYER_COLORS: [Color; 2] = [GOLD, SKYBLUE];
 
 fn window_conf() -> Conf {
     Conf {
-        window_title: "lockstep-rts e1".to_owned(),
-        window_width: (MAP_SIDE as i32) * PX_PER_TILE as i32,
-        window_height: (MAP_SIDE as i32) * PX_PER_TILE as i32,
+        window_title: "lockstep-rts".to_owned(),
+        window_width: 1024,
+        window_height: 768,
         ..Default::default()
     }
 }
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
+fn fxv(pos: Vec2Fx) -> Vec2 {
+    vec2(pos.x.to_num::<f32>(), pos.y.to_num::<f32>())
 }
 
-fn px(v: Fx) -> f32 {
-    let f: f32 = v.to_num();
-    f * PX_PER_TILE
+struct Ui {
+    cam: Vec2,
+    selection: Vec<SlotId>,
+    selected_building: Option<SlotId>,
+    groups: [Vec<SlotId>; 4],
+    drag_start: Option<Vec2>,
+    build_mode: Option<BuildingType>,
+    pending: Vec<PlayerCommand>,
+}
+
+impl Ui {
+    fn new(start: Vec2) -> Ui {
+        Ui {
+            cam: start,
+            selection: Vec::new(),
+            selected_building: None,
+            groups: Default::default(),
+            drag_start: None,
+            build_mode: None,
+            pending: Vec::new(),
+        }
+    }
+}
+
+fn terrain_texture(sim: &Sim) -> Texture2D {
+    let side = usize::from(MAP_SIDE);
+    let mut img = Image::gen_image_color(side as u16, side as u16, BLACK);
+    for y in 0..MAP_SIDE {
+        for x in 0..MAP_SIDE {
+            let c = match sim.terrain().tile(x, y) {
+                Tile::Grass => Color::from_rgba(46, 58, 38, 255),
+                Tile::Forest => Color::from_rgba(24, 44, 24, 255),
+                Tile::Berries => Color::from_rgba(120, 44, 64, 255),
+                Tile::Water => Color::from_rgba(30, 52, 92, 255),
+            };
+            img.set_pixel(u32::from(x), u32::from(y), c);
+        }
+    }
+    let tex = Texture2D::from_image(&img);
+    tex.set_filter(FilterMode::Nearest);
+    tex
+}
+
+fn fog_texture(sim: &Sim) -> Texture2D {
+    let side = usize::from(MAP_SIDE);
+    let mut img = Image::gen_image_color(side as u16, side as u16, BLACK);
+    for y in 0..MAP_SIDE {
+        for x in 0..MAP_SIDE {
+            let a = if sim.is_visible(ME, x, y) {
+                0
+            } else if sim.is_explored(ME, x, y) {
+                110
+            } else {
+                255
+            };
+            img.set_pixel(u32::from(x), u32::from(y), Color::from_rgba(6, 8, 6, a));
+        }
+    }
+    let tex = Texture2D::from_image(&img);
+    tex.set_filter(FilterMode::Nearest);
+    tex
+}
+
+fn world_of_mouse(ui: &Ui) -> Vec2 {
+    let (mx, my) = mouse_position();
+    vec2(mx, my) / TILE_PX + ui.cam
+}
+
+fn own_unit_at(sim: &Sim, w: Vec2) -> Option<SlotId> {
+    let mut best: Option<(f32, SlotId)> = None;
+    for (id, _, pl, pos) in sim.units_render() {
+        if pl != ME {
+            continue;
+        }
+        let d = (fxv(pos) - w).length();
+        if d < 0.6 && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn enemy_at(sim: &Sim, data: &GameData, w: Vec2) -> Option<CombatTarget> {
+    let mut best: Option<(f32, CombatTarget)> = None;
+    for (id, _, pl, pos) in sim.units_render() {
+        if pl == ME {
+            continue;
+        }
+        let (tx, ty) = tile_of(pos);
+        if !sim.is_visible(ME, tx, ty) {
+            continue;
+        }
+        let d = (fxv(pos) - w).length();
+        if d < 0.6 && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, CombatTarget::Unit(id)));
+        }
+    }
+    if best.is_none() {
+        for (id, bt, pl, a, _) in sim.buildings_render() {
+            if pl == ME || !sim.is_explored(ME, a.x, a.y) {
+                continue;
+            }
+            let fp = data.building(bt).footprint;
+            let inside = w.x >= f32::from(a.x)
+                && w.x < f32::from(a.x + fp.0)
+                && w.y >= f32::from(a.y)
+                && w.y < f32::from(a.y + fp.1);
+            if inside {
+                return Some(CombatTarget::Building(id));
+            }
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+fn own_building_at(sim: &Sim, data: &GameData, w: Vec2) -> Option<SlotId> {
+    for (id, bt, pl, a, _) in sim.buildings_render() {
+        if pl != ME {
+            continue;
+        }
+        let fp = data.building(bt).footprint;
+        if w.x >= f32::from(a.x)
+            && w.x < f32::from(a.x + fp.0)
+            && w.y >= f32::from(a.y)
+            && w.y < f32::from(a.y + fp.1)
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn selected_villagers(sim: &Sim, ui: &Ui) -> Vec<SlotId> {
+    ui.selection
+        .iter()
+        .copied()
+        .filter(|id| {
+            sim.units_render()
+                .any(|(uid, ut, _, _)| uid == *id && ut == UnitType::Villager)
+        })
+        .collect()
 }
 
 #[macroquad::main(window_conf)]
 async fn main() {
+    let data = GameData::load();
     let mut sim = Sim::new(SimConfig { seed: 20_260_709 });
-    let mut prev: BTreeMap<u32, Vec2Fx> = sim
+    let mut bot = Bot::new(1);
+    let terrain_tex = terrain_texture(&sim);
+    let mut fog_tex = fog_texture(&sim);
+    let mut fog_age = 0u32;
+
+    let start = sim
+        .buildings_render()
+        .find(|(_, bt, pl, _, _)| *bt == BuildingType::TownCenter && *pl == ME)
+        .map(|(_, _, _, a, _)| vec2(f32::from(a.x), f32::from(a.y)))
+        .unwrap();
+    let view_tiles = vec2(screen_width(), screen_height() - PANEL_H) / TILE_PX;
+    let mut ui = Ui::new(start - view_tiles / 2.0);
+    let mut prev: std::collections::BTreeMap<u32, Vec2Fx> = sim
         .units_render()
         .map(|(id, _, _, p)| (id.index, p))
         .collect();
-    let mut pending: Vec<PlayerCommand> = Vec::new();
     let mut acc = 0.0f32;
 
     loop {
-        if is_mouse_button_pressed(MouseButton::Left) {
-            let (mx, my) = mouse_position();
-            pending.push(PlayerCommand {
-                player: 0,
-                kind: CommandKind::Move {
-                    units: sim.live_unit_ids(0),
-                    target: Vec2Fx::new(
-                        Fx::from_num(mx / PX_PER_TILE),
-                        Fx::from_num(my / PX_PER_TILE),
-                    ),
+        let dt = get_frame_time();
+        let view_h = screen_height() - PANEL_H;
+        let view_tiles = vec2(screen_width(), view_h) / TILE_PX;
+
+        // camera pan
+        let mut pan = vec2(0.0, 0.0);
+        if is_key_down(KeyCode::Left) {
+            pan.x -= 1.0;
+        }
+        if is_key_down(KeyCode::Right) {
+            pan.x += 1.0;
+        }
+        if is_key_down(KeyCode::Up) {
+            pan.y -= 1.0;
+        }
+        if is_key_down(KeyCode::Down) {
+            pan.y += 1.0;
+        }
+        ui.cam += pan * CAM_SPEED * dt / TILE_PX;
+        ui.cam = ui.cam.clamp(
+            vec2(0.0, 0.0),
+            vec2(f32::from(MAP_SIDE), f32::from(MAP_SIDE)) - view_tiles,
+        );
+
+        let mouse = mouse_position();
+        let in_minimap = mouse.0 < MINIMAP_PX && mouse.1 > view_h;
+        let in_world = mouse.1 < view_h;
+        let w = world_of_mouse(&ui);
+
+        // hotkeys
+        if let Some(b) = ui.selected_building {
+            let trainable: Vec<UnitType> = sim
+                .buildings_render()
+                .find(|(id, _, _, _, _)| *id == b)
+                .map(|(_, bt, _, _, _)| data.building(bt).trains.clone())
+                .unwrap_or_default();
+            for (key, ut) in [
+                (KeyCode::Q, trainable.first().copied()),
+                (KeyCode::W, trainable.get(1).copied()),
+                (KeyCode::E, trainable.get(2).copied()),
+                (KeyCode::R, trainable.get(3).copied()),
+            ] {
+                if let Some(unit) = ut
+                    && is_key_pressed(key)
+                {
+                    ui.pending.push(PlayerCommand {
+                        player: ME,
+                        kind: CommandKind::Train { building: b, unit },
+                    });
+                }
+            }
+            if is_key_pressed(KeyCode::A) {
+                ui.pending.push(PlayerCommand {
+                    player: ME,
+                    kind: CommandKind::AgeUp { building: b },
+                });
+            }
+        }
+        if !selected_villagers(&sim, &ui).is_empty() {
+            for (key, bt) in [
+                (KeyCode::Q, BuildingType::House),
+                (KeyCode::W, BuildingType::Barracks),
+                (KeyCode::E, BuildingType::Mill),
+                (KeyCode::R, BuildingType::ArcheryRange),
+                (KeyCode::T, BuildingType::Tower),
+            ] {
+                if is_key_pressed(key) {
+                    ui.build_mode = Some(bt);
+                }
+            }
+        }
+        if is_key_pressed(KeyCode::Escape) {
+            ui.build_mode = None;
+        }
+        if is_key_pressed(KeyCode::S) {
+            ui.pending.push(PlayerCommand {
+                player: ME,
+                kind: CommandKind::Stop {
+                    units: ui.selection.clone(),
                 },
             });
         }
+        for (key, g) in [
+            (KeyCode::Key1, 0usize),
+            (KeyCode::Key2, 1),
+            (KeyCode::Key3, 2),
+            (KeyCode::Key4, 3),
+        ] {
+            if is_key_pressed(key) {
+                if is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl) {
+                    ui.groups[g] = ui.selection.clone();
+                } else if !ui.groups[g].is_empty() {
+                    ui.selection = ui.groups[g].clone();
+                    ui.selected_building = None;
+                }
+            }
+        }
 
-        acc = (acc + get_frame_time()).min(MAX_PENDING_TIME);
+        // mouse
+        if is_mouse_button_pressed(MouseButton::Left) {
+            if in_minimap {
+                let scale = MINIMAP_PX / f32::from(MAP_SIDE);
+                let target = vec2(mouse.0 / scale, (mouse.1 - view_h) / scale);
+                ui.cam = (target - view_tiles / 2.0).clamp(
+                    vec2(0.0, 0.0),
+                    vec2(f32::from(MAP_SIDE), f32::from(MAP_SIDE)) - view_tiles,
+                );
+            } else if in_world {
+                if let Some(bt) = ui.build_mode {
+                    let anchor = (w.x.floor() as u16, w.y.floor() as u16);
+                    ui.pending.push(PlayerCommand {
+                        player: ME,
+                        kind: CommandKind::Build {
+                            units: selected_villagers(&sim, &ui),
+                            building: bt,
+                            anchor,
+                        },
+                    });
+                    ui.build_mode = None;
+                } else {
+                    ui.drag_start = Some(vec2(mouse.0, mouse.1));
+                }
+            }
+        }
+        if is_mouse_button_released(MouseButton::Left)
+            && let Some(start_px) = ui.drag_start.take()
+        {
+            {
+                let end_px = vec2(mouse.0, mouse.1);
+                if (end_px - start_px).length() > 6.0 {
+                    let a = start_px.min(end_px) / TILE_PX + ui.cam;
+                    let b = start_px.max(end_px) / TILE_PX + ui.cam;
+                    ui.selection = sim
+                        .units_render()
+                        .filter(|(_, _, pl, pos)| {
+                            let p = fxv(*pos);
+                            *pl == ME && p.x >= a.x && p.x <= b.x && p.y >= a.y && p.y <= b.y
+                        })
+                        .map(|(id, _, _, _)| id)
+                        .collect();
+                    ui.selected_building = None;
+                } else if in_world {
+                    if let Some(id) = own_unit_at(&sim, w) {
+                        ui.selection = vec![id];
+                        ui.selected_building = None;
+                    } else if let Some(b) = own_building_at(&sim, &data, w) {
+                        ui.selected_building = Some(b);
+                        ui.selection.clear();
+                    } else {
+                        ui.selection.clear();
+                        ui.selected_building = None;
+                    }
+                }
+            }
+        }
+        if is_mouse_button_pressed(MouseButton::Right) && in_world {
+            if let Some(b) = ui.selected_building {
+                ui.pending.push(PlayerCommand {
+                    player: ME,
+                    kind: CommandKind::SetRally {
+                        building: b,
+                        target: Vec2Fx::new(Fx::from_num(w.x), Fx::from_num(w.y)),
+                    },
+                });
+            } else if !ui.selection.is_empty() {
+                let kind = if let Some(target) = enemy_at(&sim, &data, w) {
+                    CommandKind::Attack {
+                        units: ui.selection.clone(),
+                        target,
+                    }
+                } else {
+                    let (tx, ty) = (w.x.floor() as u16, w.y.floor() as u16);
+                    let on_resource = tx < MAP_SIDE && ty < MAP_SIDE && sim.resource_at(tx, ty) > 0;
+                    let villagers = selected_villagers(&sim, &ui);
+                    if on_resource && !villagers.is_empty() {
+                        CommandKind::Gather {
+                            units: villagers,
+                            tile: (tx, ty),
+                        }
+                    } else {
+                        CommandKind::Move {
+                            units: ui.selection.clone(),
+                            target: Vec2Fx::new(Fx::from_num(w.x), Fx::from_num(w.y)),
+                        }
+                    }
+                };
+                ui.pending.push(PlayerCommand { player: ME, kind });
+            }
+        }
+
+        // sim step
+        acc = (acc + dt).min(MAX_PENDING_TIME);
         while acc >= TICK_DT {
             prev = sim
                 .units_render()
                 .map(|(id, _, _, p)| (id.index, p))
                 .collect();
-            sim.tick(&pending);
-            pending.clear();
+            let mut batch = std::mem::take(&mut ui.pending);
+            batch.extend(bot.act(&sim));
+            sim.tick(&batch);
             acc -= TICK_DT;
+            fog_age += 1;
         }
         let alpha = acc / TICK_DT;
+        if fog_age >= 5 {
+            fog_tex = fog_texture(&sim);
+            fog_age = 0;
+        }
 
-        clear_background(Color::from_rgba(18, 20, 18, 255));
-        let terrain = sim.terrain();
-        for y in 0..MAP_SIDE {
-            for x in 0..MAP_SIDE {
-                let color = match terrain.tile(x, y) {
-                    Tile::Grass => continue,
-                    Tile::Forest => Color::from_rgba(24, 60, 28, 255),
-                    Tile::Berries => Color::from_rgba(120, 40, 60, 255),
-                    Tile::Water => Color::from_rgba(28, 50, 90, 255),
-                };
-                draw_rectangle(
-                    f32::from(x) * PX_PER_TILE,
-                    f32::from(y) * PX_PER_TILE,
-                    PX_PER_TILE,
-                    PX_PER_TILE,
-                    color,
+        // ---- render ----
+        clear_background(BLACK);
+        let cam_px = ui.cam * TILE_PX;
+        let map_px = f32::from(MAP_SIDE) * TILE_PX;
+        draw_texture_ex(
+            &terrain_tex,
+            -cam_px.x,
+            -cam_px.y,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(map_px, map_px)),
+                ..Default::default()
+            },
+        );
+
+        for (id, bt, pl, a, hp) in sim.buildings_render() {
+            if !sim.is_explored(ME, a.x, a.y) {
+                continue;
+            }
+            let fp = data.building(bt).footprint;
+            let px = vec2(f32::from(a.x), f32::from(a.y)) * TILE_PX - cam_px;
+            let size = vec2(f32::from(fp.0), f32::from(fp.1)) * TILE_PX;
+            let mut color = PLAYER_COLORS[usize::from(pl)];
+            if sim.building_complete(id) == Some(false) {
+                color.a = 0.5;
+            }
+            draw_rectangle(px.x, px.y, size.x, size.y, color);
+            draw_rectangle_lines(px.x, px.y, size.x, size.y, 2.0, DARKGRAY);
+            let max_hp = data.building(bt).hp;
+            if hp < max_hp {
+                let frac = hp as f32 / max_hp as f32;
+                draw_rectangle(px.x, px.y - 4.0, size.x * frac, 3.0, GREEN);
+            }
+            if ui.selected_building == Some(id) {
+                draw_rectangle_lines(
+                    px.x - 2.0,
+                    px.y - 2.0,
+                    size.x + 4.0,
+                    size.y + 4.0,
+                    2.0,
+                    WHITE,
                 );
             }
         }
 
-        for (_, _, player, anchor, _) in sim.buildings_render() {
-            draw_rectangle(
-                f32::from(anchor.x) * PX_PER_TILE,
-                f32::from(anchor.y) * PX_PER_TILE,
-                3.0 * PX_PER_TILE,
-                3.0 * PX_PER_TILE,
-                PLAYER_COLORS[usize::from(player)],
+        for (id, ut, pl, pos) in sim.units_render() {
+            let (tx, ty) = tile_of(pos);
+            if pl != ME && !sim.is_visible(ME, tx, ty) {
+                continue;
+            }
+            let p0 = prev.get(&id.index).map(|p| fxv(*p)).unwrap_or(fxv(pos));
+            let p = p0.lerp(fxv(pos), alpha) * TILE_PX - cam_px;
+            let r = if ut == UnitType::Ram { 4.0 } else { 3.0 };
+            if ui.selection.contains(&id) {
+                draw_circle_lines(p.x, p.y, r + 2.0, 1.5, WHITE);
+            }
+            draw_circle(p.x, p.y, r, PLAYER_COLORS[usize::from(pl)]);
+            if ut == UnitType::Villager {
+                draw_circle(p.x, p.y, 1.2, DARKBROWN);
+            }
+        }
+
+        draw_texture_ex(
+            &fog_tex,
+            -cam_px.x,
+            -cam_px.y,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(map_px, map_px)),
+                ..Default::default()
+            },
+        );
+
+        // build ghost
+        if let Some(bt) = ui.build_mode {
+            let fp = data.building(bt).footprint;
+            let anchor = vec2(w.x.floor(), w.y.floor());
+            let ok = (0..fp.1).all(|dy| {
+                (0..fp.0).all(|dx| {
+                    let x = anchor.x as u16 + dx;
+                    let y = anchor.y as u16 + dy;
+                    x < MAP_SIDE
+                        && y < MAP_SIDE
+                        && sim.terrain().tile(x, y) == Tile::Grass
+                        && !sim.nav_blocked(x, y)
+                })
+            });
+            let px = anchor * TILE_PX - cam_px;
+            let size = vec2(f32::from(fp.0), f32::from(fp.1)) * TILE_PX;
+            let color = if ok {
+                Color::from_rgba(80, 220, 80, 120)
+            } else {
+                Color::from_rgba(220, 60, 60, 120)
+            };
+            draw_rectangle(px.x, px.y, size.x, size.y, color);
+        }
+
+        // selection drag box
+        if let Some(s) = ui.drag_start {
+            let m = vec2(mouse.0, mouse.1);
+            let a = s.min(m);
+            let sz = (s - m).abs();
+            draw_rectangle_lines(a.x, a.y, sz.x, sz.y, 1.5, WHITE);
+        }
+
+        // ---- panel ----
+        draw_rectangle(
+            0.0,
+            view_h,
+            screen_width(),
+            PANEL_H,
+            Color::from_rgba(16, 16, 20, 255),
+        );
+        let scale = MINIMAP_PX / f32::from(MAP_SIDE);
+        draw_texture_ex(
+            &terrain_tex,
+            0.0,
+            view_h,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(MINIMAP_PX, MINIMAP_PX * 0.55)),
+                ..Default::default()
+            },
+        );
+        for (_, _, pl, pos) in sim.units_render() {
+            let (tx, ty) = tile_of(pos);
+            if pl == ME || sim.is_visible(ME, tx, ty) {
+                let p = fxv(pos);
+                draw_rectangle(
+                    p.x * scale,
+                    view_h + p.y * scale * 0.55,
+                    2.0,
+                    2.0,
+                    PLAYER_COLORS[usize::from(pl)],
+                );
+            }
+        }
+        draw_rectangle_lines(
+            ui.cam.x * scale,
+            view_h + ui.cam.y * scale * 0.55,
+            view_tiles.x * scale,
+            view_tiles.y * scale * 0.55,
+            1.0,
+            WHITE,
+        );
+
+        let ps = sim.player(ME);
+        let hud = format!(
+            "food {}   wood {}   pop {}/{}   age {}",
+            ps.food,
+            ps.wood,
+            ps.pop_used,
+            ps.pop_cap.min(data.rules.pop_ceiling),
+            ps.age
+        );
+        draw_text(hud, MINIMAP_PX + 16.0, view_h + 24.0, 22.0, WHITE);
+        let help = if ui.selected_building.is_some() {
+            "Q/W/E/R train   A age up   right-click rally"
+        } else if !selected_villagers(&sim, &ui).is_empty() {
+            "right-click move/gather   Q house W barracks E mill R range T tower   S stop"
+        } else if !ui.selection.is_empty() {
+            "right-click move/attack   S stop   ctrl+1-4 group"
+        } else {
+            "left-click/drag select   1-4 recall group   arrows pan"
+        };
+        draw_text(help, MINIMAP_PX + 16.0, view_h + 50.0, 18.0, GRAY);
+        draw_text(
+            format!("tick {}", sim.tick_count()),
+            MINIMAP_PX + 16.0,
+            view_h + 74.0,
+            16.0,
+            DARKGRAY,
+        );
+
+        if let Some(result) = sim.result() {
+            let msg = match result {
+                MatchResult::Winner(p) if p == ME => "VICTORY",
+                MatchResult::Winner(_) => "DEFEAT",
+                MatchResult::Draw => "DRAW",
+            };
+            let dims = measure_text(msg, None, 64, 1.0);
+            draw_text(
+                msg,
+                (screen_width() - dims.width) / 2.0,
+                view_h / 2.0,
+                64.0,
+                if msg == "VICTORY" { GOLD } else { RED },
             );
         }
 
-        for (id, _, player, pos) in sim.units_render() {
-            let p0 = prev.get(&id.index).copied().unwrap_or(pos);
-            let x = lerp(px(p0.x), px(pos.x), alpha);
-            let y = lerp(px(p0.y), px(pos.y), alpha);
-            draw_circle(x, y, 2.0, PLAYER_COLORS[usize::from(player)]);
-        }
-
-        draw_text(
-            format!("tick {}  hash {:#018x}", sim.tick_count(), sim.state_hash()),
-            8.0,
-            16.0,
-            18.0,
-            WHITE,
-        );
         next_frame().await
     }
 }
