@@ -11,7 +11,7 @@ use crate::store::{SlotId, Slots};
 use crate::terrain::{MAP_SIDE, TerrainGrid, Tile, TilePos};
 
 pub const TICK_RATE: u32 = 20;
-pub const SIM_VERSION: u16 = 3;
+pub const SIM_VERSION: u16 = 4;
 pub const N_PLAYERS: usize = 2;
 
 const ARRIVE_RAW: i32 = 1 << 14;
@@ -62,6 +62,8 @@ pub struct Units {
     pub work_timer: Vec<u32>,
 }
 
+pub const MAX_QUEUE: usize = 5;
+
 #[derive(Default)]
 pub struct Buildings {
     pub slots: Slots,
@@ -70,6 +72,9 @@ pub struct Buildings {
     /// Top-left tile of the footprint.
     pub anchor: Vec<TilePos>,
     pub hp: Vec<u32>,
+    /// FIFO production queue: (unit, remaining ticks). Head trains first.
+    pub queue: Vec<Vec<(UnitType, u32)>>,
+    pub rally: Vec<Option<Vec2Fx>>,
 }
 
 pub struct Sim {
@@ -256,11 +261,15 @@ impl Sim {
             self.buildings.player[i] = player;
             self.buildings.anchor[i] = anchor;
             self.buildings.hp[i] = hp;
+            self.buildings.queue[i].clear();
+            self.buildings.rally[i] = None;
         } else {
             self.buildings.btype.push(btype);
             self.buildings.player.push(player);
             self.buildings.anchor.push(anchor);
             self.buildings.hp.push(hp);
+            self.buildings.queue.push(Vec::new());
+            self.buildings.rally.push(None);
         }
         id
     }
@@ -270,6 +279,7 @@ impl Sim {
             self.apply(cmd);
         }
         self.economy_tick();
+        self.production_tick();
         self.move_units();
         self.tick_count += 1;
     }
@@ -341,6 +351,65 @@ impl Sim {
                 }
             }
         }
+    }
+
+    fn production_tick(&mut self) {
+        let pop_ceiling = self.data.rules.pop_ceiling;
+        let live: Vec<u32> = self
+            .buildings
+            .slots
+            .iter_live()
+            .map(|id| id.index)
+            .collect();
+        for b in live {
+            let b = b as usize;
+            let Some(&(unit, remaining)) = self.buildings.queue[b].first() else {
+                continue;
+            };
+            if remaining > 0 {
+                self.buildings.queue[b][0].1 = remaining - 1;
+                continue;
+            }
+            let player = self.buildings.player[b];
+            let stats = self.data.unit(unit);
+            let pop = stats.pop;
+            let ps = &self.players[usize::from(player)];
+            if ps.pop_used + pop > ps.pop_cap.min(pop_ceiling) {
+                continue;
+            }
+            let anchor = self.buildings.anchor[b];
+            let (fw, fh) = self.data.building(self.buildings.btype[b]).footprint;
+            let Some(tile) = self.free_tile_around(anchor, fw, fh) else {
+                continue;
+            };
+            let rally = self.buildings.rally[b];
+            let id = self.spawn_unit(unit, player, tile_center(tile.0, tile.1));
+            if let Some(r) = rally {
+                self.units.move_target[id.index as usize] = Some(r);
+            }
+            self.buildings.queue[b].remove(0);
+        }
+    }
+
+    fn free_tile_around(&self, anchor: TilePos, fw: u16, fh: u16) -> Option<(u16, u16)> {
+        let x0 = i32::from(anchor.x) - 1;
+        let y0 = i32::from(anchor.y) - 1;
+        let x1 = i32::from(anchor.x) + i32::from(fw);
+        let y1 = i32::from(anchor.y) + i32::from(fh);
+        let mut ring = Vec::new();
+        for x in x0..=x1 {
+            ring.push((x, y0));
+        }
+        for y in (y0 + 1)..y1 {
+            ring.push((x1, y));
+            ring.push((x0, y));
+        }
+        for x in x0..=x1 {
+            ring.push((x, y1));
+        }
+        ring.into_iter()
+            .find(|(x, y)| !self.nav.is_blocked(*x, *y))
+            .map(|(x, y)| (x as u16, y as u16))
     }
 
     fn take_resource(&mut self, i: usize, tile: (u16, u16)) {
@@ -479,6 +548,23 @@ impl Sim {
             h.write_u16(self.buildings.anchor[i].x);
             h.write_u16(self.buildings.anchor[i].y);
             h.write_u32(self.buildings.hp[i]);
+            h.write_u8(self.buildings.queue[i].len() as u8);
+            for (ut, remaining) in &self.buildings.queue[i] {
+                h.write_u8(ut.as_u8());
+                h.write_u32(*remaining);
+            }
+            match self.buildings.rally[i] {
+                Some(r) => {
+                    h.write_u8(1);
+                    h.write_i32(r.x.to_bits());
+                    h.write_i32(r.y.to_bits());
+                }
+                None => {
+                    h.write_u8(0);
+                    h.write_i32(0);
+                    h.write_i32(0);
+                }
+            }
         }
         for r in &self.resources {
             h.write_u16(*r);
@@ -522,6 +608,21 @@ impl Sim {
             .slots
             .is_live(id)
             .then(|| self.units.task[id.index as usize])
+    }
+
+    pub fn building_queue(&self, id: SlotId) -> Option<&[(UnitType, u32)]> {
+        self.buildings
+            .slots
+            .is_live(id)
+            .then(|| self.buildings.queue[id.index as usize].as_slice())
+    }
+
+    pub fn live_building_ids(&self, player: u8) -> Vec<SlotId> {
+        self.buildings
+            .slots
+            .iter_live()
+            .filter(|id| self.buildings.player[id.index as usize] == player)
+            .collect()
     }
 
     pub fn nav_blocked(&self, x: u16, y: u16) -> bool {
@@ -585,6 +686,17 @@ impl Sim {
                     }
                 }
             }
+            CommandKind::Train { building, unit } => {
+                self.apply_train(cmd.player, *building, *unit);
+            }
+            CommandKind::CancelQueue { building, slot } => {
+                self.apply_cancel(cmd.player, *building, *slot);
+            }
+            CommandKind::SetRally { building, target } => {
+                if self.owns_building(cmd.player, *building) {
+                    self.buildings.rally[building.index as usize] = Some(clamp_to_map(*target));
+                }
+            }
             CommandKind::Gather { units, tile } => {
                 let (tx, ty) = *tile;
                 if tx >= MAP_SIDE || ty >= MAP_SIDE || self.resource_at(tx, ty) == 0 {
@@ -606,6 +718,58 @@ impl Sim {
 
     fn owns_unit(&self, player: u8, id: SlotId) -> bool {
         self.units.slots.is_live(id) && self.units.player[id.index as usize] == player
+    }
+
+    fn owns_building(&self, player: u8, id: SlotId) -> bool {
+        self.buildings.slots.is_live(id) && self.buildings.player[id.index as usize] == player
+    }
+
+    fn apply_train(&mut self, player: u8, building: SlotId, unit: UnitType) {
+        if !self.owns_building(player, building) {
+            return;
+        }
+        let b = building.index as usize;
+        if self.buildings.queue[b].len() >= MAX_QUEUE {
+            return;
+        }
+        if !self
+            .data
+            .building(self.buildings.btype[b])
+            .trains
+            .contains(&unit)
+        {
+            return;
+        }
+        let stats = self.data.unit(unit);
+        let (cost_food, cost_wood, train_time, age) = (
+            stats.cost_food,
+            stats.cost_wood,
+            stats.train_time,
+            stats.age,
+        );
+        let ps = &mut self.players[usize::from(player)];
+        if ps.age < age || ps.food < cost_food || ps.wood < cost_wood {
+            return;
+        }
+        ps.food -= cost_food;
+        ps.wood -= cost_wood;
+        self.buildings.queue[b].push((unit, train_time));
+    }
+
+    fn apply_cancel(&mut self, player: u8, building: SlotId, slot: u8) {
+        if !self.owns_building(player, building) {
+            return;
+        }
+        let b = building.index as usize;
+        if usize::from(slot) >= self.buildings.queue[b].len() {
+            return;
+        }
+        let (unit, _) = self.buildings.queue[b].remove(usize::from(slot));
+        let stats = self.data.unit(unit);
+        let (cost_food, cost_wood) = (stats.cost_food, stats.cost_wood);
+        let ps = &mut self.players[usize::from(player)];
+        ps.food += cost_food;
+        ps.wood += cost_wood;
     }
 
     // Sequential in-place update in ascending row order: unit i sees the
@@ -730,6 +894,31 @@ impl Sim {
 
     pub(crate) fn test_set_work_timer(&mut self, row: usize, v: u32) {
         self.units.work_timer[row] = v;
+    }
+
+    pub(crate) fn test_set_pop_used(&mut self, p: usize, v: u32) {
+        self.players[p].pop_used = v;
+    }
+
+    pub(crate) fn test_set_rally(&mut self, row: usize, v: Option<Vec2Fx>) {
+        self.buildings.rally[row] = v;
+    }
+
+    pub(crate) fn test_push_queue(&mut self, row: usize, unit: UnitType, remaining: u32) {
+        self.buildings.queue[row].push((unit, remaining));
+    }
+
+    pub(crate) fn test_spawn_building(
+        &mut self,
+        btype: BuildingType,
+        player: u8,
+        anchor: TilePos,
+    ) -> SlotId {
+        self.spawn_building(btype, player, anchor)
+    }
+
+    pub(crate) fn test_move_target(&self, row: usize) -> Option<Vec2Fx> {
+        self.units.move_target[row]
     }
 }
 
@@ -1027,6 +1216,204 @@ mod tests {
         let mut s = sim();
         s.test_set_work_timer(0, 3);
         assert_ne!(s.state_hash(), base, "work timer not hashed");
+    }
+
+    fn own_tc(s: &Sim) -> SlotId {
+        s.live_building_ids(0)
+            .into_iter()
+            .find(|id| {
+                s.buildings_render()
+                    .any(|(bid, bt, _, _, _)| bid == *id && bt == BuildingType::TownCenter)
+            })
+            .unwrap()
+    }
+
+    fn train_cmd(player: u8, building: SlotId, unit: UnitType) -> PlayerCommand {
+        PlayerCommand {
+            player,
+            kind: CommandKind::Train { building, unit },
+        }
+    }
+
+    fn grass_anchor_near_tc(s: &Sim) -> TilePos {
+        let tc = own_tc(s);
+        let a = s
+            .buildings_render()
+            .find(|(id, _, _, _, _)| *id == tc)
+            .map(|(_, _, _, a, _)| a)
+            .unwrap();
+        for dist in 4..40u16 {
+            let cand = TilePos {
+                x: a.x + dist,
+                y: a.y,
+            };
+            if cand.x + 3 >= MAP_SIDE {
+                break;
+            }
+            let clear = (0..3).all(|dy| {
+                (0..3).all(|dx| {
+                    !s.nav_blocked(cand.x + dx, cand.y + dy)
+                        && s.terrain().tile(cand.x + dx, cand.y + dy) == Tile::Grass
+                })
+            });
+            if clear {
+                return cand;
+            }
+        }
+        panic!("no clear 3x3 near TC");
+    }
+
+    #[test]
+    fn train_villager_deducts_cost_and_spawns_after_train_time() {
+        let mut s = sim();
+        let tc = own_tc(&s);
+        let data = GameData::load();
+        let cost = data.unit(UnitType::Villager).cost_food;
+        let time = data.unit(UnitType::Villager).train_time;
+        let food0 = s.player(0).food;
+        let n0 = s.live_unit_ids(0).len();
+        let pop0 = s.player(0).pop_used;
+        s.tick(&[train_cmd(0, tc, UnitType::Villager)]);
+        assert_eq!(s.player(0).food, food0 - cost, "cost deducted at enqueue");
+        assert_eq!(s.building_queue(tc).unwrap().len(), 1);
+        for _ in 0..=time {
+            s.tick(&[]);
+        }
+        assert_eq!(s.live_unit_ids(0).len(), n0 + 1, "villager spawned");
+        assert_eq!(s.player(0).pop_used, pop0 + 1);
+        assert!(s.building_queue(tc).unwrap().is_empty());
+    }
+
+    #[test]
+    fn train_rejects_unaffordable_and_wrong_trainer() {
+        let mut a = sim();
+        let mut b = sim();
+        let tc = own_tc(&a);
+        a.test_set_player_food(0, 0);
+        b.test_set_player_food(0, 0);
+        a.tick(&[train_cmd(0, tc, UnitType::Villager)]);
+        b.tick(&[]);
+        assert_eq!(
+            a.state_hash(),
+            b.state_hash(),
+            "unaffordable must be a noop"
+        );
+
+        let mut a = sim();
+        let mut b = sim();
+        let tc = own_tc(&a);
+        a.tick(&[train_cmd(0, tc, UnitType::Militia)]);
+        b.tick(&[]);
+        assert_eq!(a.state_hash(), b.state_hash(), "TC does not train militia");
+    }
+
+    #[test]
+    fn train_rejects_age_gated_units() {
+        let mut a = sim();
+        let anchor = grass_anchor_near_tc(&a);
+        let mut b = sim();
+        let ba = a.test_spawn_building(BuildingType::Barracks, 0, anchor);
+        b.test_spawn_building(BuildingType::Barracks, 0, anchor);
+        a.tick(&[train_cmd(0, ba, UnitType::Cavalry)]);
+        b.tick(&[]);
+        assert_eq!(a.state_hash(), b.state_hash(), "cavalry needs age 2");
+
+        let mut c = sim();
+        let ba = c.test_spawn_building(BuildingType::Barracks, 0, anchor);
+        c.tick(&[train_cmd(0, ba, UnitType::Militia)]);
+        assert_eq!(c.building_queue(ba).unwrap().len(), 1, "militia is age 1");
+    }
+
+    #[test]
+    fn queue_caps_and_cancel_refunds() {
+        let mut s = sim();
+        let tc = own_tc(&s);
+        let cost = GameData::load().unit(UnitType::Villager).cost_food;
+        s.test_set_player_food(0, cost * 10);
+        let food0 = s.player(0).food;
+        let cmds: Vec<PlayerCommand> = (0..7)
+            .map(|_| train_cmd(0, tc, UnitType::Villager))
+            .collect();
+        s.tick(&cmds);
+        assert_eq!(s.building_queue(tc).unwrap().len(), MAX_QUEUE);
+        assert_eq!(
+            s.player(0).food,
+            food0 - cost * MAX_QUEUE as u32,
+            "only queued entries charged"
+        );
+        s.tick(&[PlayerCommand {
+            player: 0,
+            kind: CommandKind::CancelQueue {
+                building: tc,
+                slot: 0,
+            },
+        }]);
+        assert_eq!(s.building_queue(tc).unwrap().len(), MAX_QUEUE - 1);
+        assert_eq!(
+            s.player(0).food,
+            food0 - cost * (MAX_QUEUE as u32 - 1),
+            "cancel refunds"
+        );
+    }
+
+    #[test]
+    fn pop_cap_stalls_training_until_space() {
+        let mut s = sim();
+        let tc = own_tc(&s);
+        let time = GameData::load().unit(UnitType::Villager).train_time;
+        let n0 = s.live_unit_ids(0).len();
+        s.tick(&[train_cmd(0, tc, UnitType::Villager)]);
+        let cap = s.player(0).pop_cap;
+        s.test_set_pop_used(0, cap);
+        for _ in 0..=time + 20 {
+            s.tick(&[]);
+        }
+        assert_eq!(s.live_unit_ids(0).len(), n0, "no spawn while pop-blocked");
+        assert_eq!(s.building_queue(tc).unwrap().len(), 1, "entry stays queued");
+        s.test_set_pop_used(0, cap - 1);
+        for _ in 0..3 {
+            s.tick(&[]);
+        }
+        assert_eq!(s.live_unit_ids(0).len(), n0 + 1, "spawns once pop frees");
+    }
+
+    #[test]
+    fn rally_point_sends_fresh_units() {
+        let mut s = sim();
+        let tc = own_tc(&s);
+        let time = GameData::load().unit(UnitType::Villager).train_time;
+        let rally = tile_center(90, 90);
+        s.tick(&[PlayerCommand {
+            player: 0,
+            kind: CommandKind::SetRally {
+                building: tc,
+                target: rally,
+            },
+        }]);
+        let before: Vec<SlotId> = s.live_unit_ids(0);
+        s.tick(&[train_cmd(0, tc, UnitType::Villager)]);
+        for _ in 0..=time + 2 {
+            s.tick(&[]);
+        }
+        let new_id = s
+            .live_unit_ids(0)
+            .into_iter()
+            .find(|id| !before.contains(id))
+            .expect("new unit");
+        assert_eq!(s.test_move_target(new_id.index as usize), Some(rally));
+    }
+
+    #[test]
+    fn hash_is_sensitive_to_production_fields() {
+        let base = sim().state_hash();
+
+        let mut s = sim();
+        s.test_push_queue(0, UnitType::Villager, 100);
+        assert_ne!(s.state_hash(), base, "queue not hashed");
+
+        let mut s = sim();
+        s.test_set_rally(0, Some(tile_center(3, 3)));
+        assert_ne!(s.state_hash(), base, "rally not hashed");
     }
 
     #[test]

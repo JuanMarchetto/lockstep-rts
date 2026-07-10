@@ -75,6 +75,25 @@ impl Replay {
                     out.extend_from_slice(&tile.0.to_le_bytes());
                     out.extend_from_slice(&tile.1.to_le_bytes());
                 }
+                CommandKind::Train { building, unit } => {
+                    out.push(3);
+                    out.extend_from_slice(&building.index.to_le_bytes());
+                    out.extend_from_slice(&building.generation.to_le_bytes());
+                    out.push(unit.as_u8());
+                }
+                CommandKind::CancelQueue { building, slot } => {
+                    out.push(4);
+                    out.extend_from_slice(&building.index.to_le_bytes());
+                    out.extend_from_slice(&building.generation.to_le_bytes());
+                    out.push(*slot);
+                }
+                CommandKind::SetRally { building, target } => {
+                    out.push(5);
+                    out.extend_from_slice(&building.index.to_le_bytes());
+                    out.extend_from_slice(&building.generation.to_le_bytes());
+                    out.extend_from_slice(&target.x.to_bits().to_le_bytes());
+                    out.extend_from_slice(&target.y.to_bits().to_le_bytes());
+                }
             }
         }
         out
@@ -125,6 +144,20 @@ impl Replay {
                 2 => CommandKind::Gather {
                     units: c.ids()?,
                     tile: (c.u16()?, c.u16()?),
+                },
+                3 => CommandKind::Train {
+                    building: c.slot_id()?,
+                    unit: *sim_data::UNIT_TYPES
+                        .get(usize::from(c.u8()?))
+                        .ok_or(ReplayError::Limits)?,
+                },
+                4 => CommandKind::CancelQueue {
+                    building: c.slot_id()?,
+                    slot: c.u8()?,
+                },
+                5 => CommandKind::SetRally {
+                    building: c.slot_id()?,
+                    target: Vec2Fx::new(Fx::from_bits(c.i32()?), Fx::from_bits(c.i32()?)),
                 },
                 _ => return Err(ReplayError::Limits),
             };
@@ -188,6 +221,13 @@ impl<'a> Cursor<'a> {
 
     fn u64(&mut self) -> Result<u64, ReplayError> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn slot_id(&mut self) -> Result<SlotId, ReplayError> {
+        Ok(SlotId {
+            index: self.u32()?,
+            generation: self.u32()?,
+        })
     }
 
     fn ids(&mut self) -> Result<Vec<SlotId>, ReplayError> {
@@ -389,7 +429,7 @@ mod prop_tests {
             proptest::num::i32::ANY,
             proptest::num::i32::ANY,
             proptest::num::u8::ANY,
-            0u8..3,
+            0u8..6,
         )
             .prop_map(|(ids, tx, ty, player, variant)| PlayerCommand {
                 player,
@@ -399,9 +439,30 @@ mod prop_tests {
                         target: Vec2Fx::new(Fx::from_bits(tx), Fx::from_bits(ty)),
                     },
                     1 => CommandKind::Stop { units: ids },
-                    _ => CommandKind::Gather {
+                    2 => CommandKind::Gather {
                         units: ids,
                         tile: (tx as u16, ty as u16),
+                    },
+                    3 => CommandKind::Train {
+                        building: SlotId {
+                            index: tx as u32,
+                            generation: ty as u32,
+                        },
+                        unit: sim_data::UNIT_TYPES[usize::from(player) % sim_data::N_UNIT_TYPES],
+                    },
+                    4 => CommandKind::CancelQueue {
+                        building: SlotId {
+                            index: tx as u32,
+                            generation: ty as u32,
+                        },
+                        slot: player,
+                    },
+                    _ => CommandKind::SetRally {
+                        building: SlotId {
+                            index: tx as u32,
+                            generation: ty as u32,
+                        },
+                        target: Vec2Fx::new(Fx::from_bits(tx), Fx::from_bits(ty)),
                     },
                 },
             });

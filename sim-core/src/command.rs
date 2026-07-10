@@ -14,6 +14,18 @@ pub enum CommandKind {
         units: Vec<SlotId>,
         tile: (u16, u16),
     },
+    Train {
+        building: SlotId,
+        unit: sim_data::UnitType,
+    },
+    CancelQueue {
+        building: SlotId,
+        slot: u8,
+    },
+    SetRally {
+        building: SlotId,
+        target: Vec2Fx,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
