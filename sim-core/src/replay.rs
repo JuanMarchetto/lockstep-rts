@@ -138,6 +138,17 @@ fn encode_command(out: &mut Vec<u8>, cmd: &PlayerCommand) {
             out.extend_from_slice(&target.x.to_bits().to_le_bytes());
             out.extend_from_slice(&target.y.to_bits().to_le_bytes());
         }
+        CommandKind::Garrison { units, building } => {
+            out.push(11);
+            put_ids(out, units);
+            out.extend_from_slice(&building.index.to_le_bytes());
+            out.extend_from_slice(&building.generation.to_le_bytes());
+        }
+        CommandKind::Ungarrison { building } => {
+            out.push(12);
+            out.extend_from_slice(&building.index.to_le_bytes());
+            out.extend_from_slice(&building.generation.to_le_bytes());
+        }
     }
 }
 
@@ -192,6 +203,13 @@ fn decode_command(c: &mut Cursor) -> Result<PlayerCommand, ReplayError> {
         10 => CommandKind::AttackMove {
             units: c.ids()?,
             target: Vec2Fx::new(Fx::from_bits(c.i32()?), Fx::from_bits(c.i32()?)),
+        },
+        11 => CommandKind::Garrison {
+            units: c.ids()?,
+            building: c.slot_id()?,
+        },
+        12 => CommandKind::Ungarrison {
+            building: c.slot_id()?,
         },
         _ => return Err(ReplayError::Limits),
     };
@@ -409,6 +427,25 @@ mod tests {
                         },
                     },
                 ),
+                (
+                    12,
+                    PlayerCommand {
+                        player: 1,
+                        kind: CommandKind::Garrison {
+                            units: vec![sid(2, 0)],
+                            building: sid(0, 0),
+                        },
+                    },
+                ),
+                (
+                    13,
+                    PlayerCommand {
+                        player: 1,
+                        kind: CommandKind::Ungarrison {
+                            building: sid(0, 0),
+                        },
+                    },
+                ),
             ],
         }
     }
@@ -554,7 +591,7 @@ mod prop_tests {
             proptest::num::i32::ANY,
             proptest::num::i32::ANY,
             proptest::num::u8::ANY,
-            0u8..11,
+            0u8..13,
         )
             .prop_map(|(ids, tx, ty, player, variant)| PlayerCommand {
                 player,
@@ -622,9 +659,22 @@ mod prop_tests {
                             generation: ty as u32,
                         },
                     },
-                    _ => CommandKind::AttackMove {
+                    10 => CommandKind::AttackMove {
                         units: ids,
                         target: Vec2Fx::new(Fx::from_bits(tx), Fx::from_bits(ty)),
+                    },
+                    11 => CommandKind::Garrison {
+                        units: ids,
+                        building: SlotId {
+                            index: tx as u32,
+                            generation: ty as u32,
+                        },
+                    },
+                    _ => CommandKind::Ungarrison {
+                        building: SlotId {
+                            index: tx as u32,
+                            generation: ty as u32,
+                        },
                     },
                 },
             });

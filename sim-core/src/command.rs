@@ -46,6 +46,13 @@ pub enum CommandKind {
         units: Vec<SlotId>,
         target: Vec2Fx,
     },
+    Garrison {
+        units: Vec<SlotId>,
+        building: SlotId,
+    },
+    Ungarrison {
+        building: SlotId,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

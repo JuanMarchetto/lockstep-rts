@@ -127,6 +127,9 @@ pub struct BuildingData {
     pub attack_range_raw: i32,
     pub attack_cooldown: u32,
     pub los: u16,
+    pub garrison_capacity: u8,
+    pub garrison_range_raw: i32,
+    pub garrison_cooldown: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Deserialize)]

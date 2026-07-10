@@ -11,7 +11,7 @@ use crate::store::{SlotId, Slots};
 use crate::terrain::{MAP_SIDE, TerrainGrid, Tile, TilePos};
 
 pub const TICK_RATE: u32 = 20;
-pub const SIM_VERSION: u16 = 10;
+pub const SIM_VERSION: u16 = 11;
 pub const N_PLAYERS: usize = 2;
 
 const ARRIVE_RAW: i32 = 1 << 14;
@@ -49,6 +49,9 @@ pub enum Task {
     Build {
         site: SlotId,
     },
+    Garrison {
+        building: SlotId,
+    },
 }
 
 #[derive(Default)]
@@ -68,6 +71,8 @@ pub struct Units {
     /// Attack-move destination: while set, the unit auto-engages en route
     /// and resumes toward this point when its target dies.
     pub attack_move: Vec<Option<Vec2Fx>>,
+    /// The building sheltering this unit; garrisoned units leave the field.
+    pub garrisoned_in: Vec<Option<SlotId>>,
 }
 
 pub const MAX_QUEUE: usize = 5;
@@ -89,6 +94,7 @@ pub struct Buildings {
     pub cooldown: Vec<u32>,
     /// Remaining research ticks (age-up) — blocks the training queue.
     pub researching: Vec<Option<u32>>,
+    pub garrison: Vec<Vec<SlotId>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -315,6 +321,7 @@ impl Sim {
             self.units.combat_target[i] = None;
             self.units.cooldown[i] = 0;
             self.units.attack_move[i] = None;
+            self.units.garrisoned_in[i] = None;
         } else {
             self.units.utype.push(utype);
             self.units.player.push(player);
@@ -328,6 +335,7 @@ impl Sim {
             self.units.combat_target.push(None);
             self.units.cooldown.push(0);
             self.units.attack_move.push(None);
+            self.units.garrisoned_in.push(None);
         }
         id
     }
@@ -376,6 +384,7 @@ impl Sim {
             self.buildings.complete[i] = complete;
             self.buildings.cooldown[i] = 0;
             self.buildings.researching[i] = None;
+            self.buildings.garrison[i].clear();
         } else {
             self.buildings.btype.push(btype);
             self.buildings.player.push(player);
@@ -387,6 +396,7 @@ impl Sim {
             self.buildings.complete.push(complete);
             self.buildings.cooldown.push(0);
             self.buildings.researching.push(None);
+            self.buildings.garrison.push(Vec::new());
         }
         id
     }
@@ -466,6 +476,38 @@ impl Sim {
                     let d = center - self.units.pos[i];
                     if d.mag().to_bits() <= reach {
                         self.units.move_target[i] = None;
+                    } else if self.units.move_target[i].is_none() {
+                        self.units.move_target[i] = Some(center);
+                    }
+                }
+                Task::Garrison { building } => {
+                    if !self.buildings.slots.is_live(building)
+                        || !self.buildings.complete[building.index as usize]
+                    {
+                        self.units.task[i] = Task::None;
+                        self.units.move_target[i] = None;
+                        continue;
+                    }
+                    let b = building.index as usize;
+                    let stats = self.data.building(self.buildings.btype[b]);
+                    if self.buildings.garrison[b].len() >= usize::from(stats.garrison_capacity) {
+                        self.units.task[i] = Task::None;
+                        self.units.move_target[i] = None;
+                        continue;
+                    }
+                    let center = building_center(self.buildings.anchor[b], stats.footprint);
+                    let reach =
+                        (i32::from(stats.footprint.0.max(stats.footprint.1)) << 16) / 2 + 65536;
+                    let d = center - self.units.pos[i];
+                    if d.mag().to_bits() <= reach {
+                        let uid = SlotId {
+                            index: i as u32,
+                            generation: self.units.slots.gen_of_row(i as u32),
+                        };
+                        self.units.task[i] = Task::None;
+                        self.units.move_target[i] = None;
+                        self.units.garrisoned_in[i] = Some(building);
+                        self.buildings.garrison[b].push(uid);
                     } else if self.units.move_target[i].is_none() {
                         self.units.move_target[i] = Some(center);
                     }
@@ -591,12 +633,14 @@ impl Sim {
     }
 
     // Target position, extra reach and a still-valid flag for a combat target.
+    fn is_targetable_unit(&self, id: SlotId) -> bool {
+        self.units.slots.is_live(id) && self.units.garrisoned_in[id.index as usize].is_none()
+    }
+
     fn resolve_target(&self, target: CombatTarget) -> Option<(Vec2Fx, i32)> {
         match target {
             CombatTarget::Unit(id) => self
-                .units
-                .slots
-                .is_live(id)
+                .is_targetable_unit(id)
                 .then(|| (self.units.pos[id.index as usize], 1 << 15)),
             CombatTarget::Building(id) => self.buildings.slots.is_live(id).then(|| {
                 let b = id.index as usize;
@@ -674,6 +718,10 @@ impl Sim {
         if self.buildings.btype[b] == BuildingType::Farm {
             let idx = usize::from(anchor.y) * usize::from(MAP_SIDE) + usize::from(anchor.x);
             self.resources[idx] = 0;
+        }
+        for uid in std::mem::take(&mut self.buildings.garrison[b]) {
+            self.units.garrisoned_in[uid.index as usize] = None;
+            self.kill_unit(uid);
         }
         self.buildings.slots.kill(id);
     }
@@ -754,7 +802,8 @@ impl Sim {
             if !self.units.slots.is_live(SlotId {
                 index: i as u32,
                 generation: self.units.slots.gen_of_row(i as u32),
-            }) {
+            }) || self.units.garrisoned_in[i].is_some()
+            {
                 continue;
             }
             let utype = self.units.utype[i];
@@ -832,7 +881,12 @@ impl Sim {
         for b in &blive {
             let b = *b as usize;
             let stats = self.data.building(self.buildings.btype[b]);
-            if stats.attack == 0
+            // Garrisoned defenders add their arrows; a town center only
+            // fires while occupied.
+            let arrows = self.buildings.garrison[b].len() as u32;
+            let attack = stats.attack + arrows;
+            if attack == 0
+                || (stats.attack == 0 && arrows == 0)
                 || !self.buildings.complete[b]
                 || self.buildings.cooldown[b] > 0
                 || !self.buildings.slots.is_live(SlotId {
@@ -842,12 +896,19 @@ impl Sim {
             {
                 continue;
             }
+            let (range_raw, cooldown) = if stats.attack > 0 {
+                (stats.attack_range_raw, stats.attack_cooldown)
+            } else {
+                (stats.garrison_range_raw, stats.garrison_cooldown)
+            };
             let center = building_center(self.buildings.anchor[b], stats.footprint);
-            let range = i64::from(stats.attack_range_raw);
+            let range = i64::from(range_raw);
             let player = self.buildings.player[b];
             let mut best: Option<(i64, SlotId)> = None;
             for id in self.units.slots.iter_live() {
-                if self.units.player[id.index as usize] == player {
+                if self.units.player[id.index as usize] == player
+                    || self.units.garrisoned_in[id.index as usize].is_some()
+                {
                     continue;
                 }
                 let d = self.units.pos[id.index as usize] - center;
@@ -858,8 +919,8 @@ impl Sim {
                 }
             }
             if let Some((_, victim)) = best {
-                self.buildings.cooldown[b] = stats.attack_cooldown;
-                self.deal_damage(CombatTarget::Unit(victim), stats.attack, 0, true);
+                self.buildings.cooldown[b] = cooldown;
+                self.deal_damage(CombatTarget::Unit(victim), attack, 0, true);
             }
         }
 
@@ -876,6 +937,9 @@ impl Sim {
         let unit_rows: Vec<u32> = self.units.slots.iter_live().map(|id| id.index).collect();
         for i in unit_rows {
             let i = i as usize;
+            if self.units.garrisoned_in[i].is_some() {
+                continue;
+            }
             let p = usize::from(self.units.player[i]);
             let los = self.data.unit(self.units.utype[i]).los;
             let (tx, ty) = tile_of(self.units.pos[i]);
@@ -927,7 +991,9 @@ impl Sim {
         let mut best: Option<(i64, CombatTarget)> = None;
         let unit_reach = range + (1 << 15);
         for id in self.units.slots.iter_live() {
-            if self.units.player[id.index as usize] == me {
+            if self.units.player[id.index as usize] == me
+                || self.units.garrisoned_in[id.index as usize].is_some()
+            {
                 continue;
             }
             let d = self.units.pos[id.index as usize] - pos;
@@ -959,7 +1025,9 @@ impl Sim {
         let pos = self.units.pos[i];
         let mut best: Option<(i64, SlotId)> = None;
         for id in self.units.slots.iter_live() {
-            if self.units.player[id.index as usize] == my_player {
+            if self.units.player[id.index as usize] == my_player
+                || self.units.garrisoned_in[id.index as usize].is_some()
+            {
                 continue;
             }
             let d = self.units.pos[id.index as usize] - pos;
@@ -1233,6 +1301,7 @@ impl Sim {
                 Task::Gather { tile } => (1, u32::from(tile.0), u32::from(tile.1)),
                 Task::DropOff { resume } => (2, u32::from(resume.0), u32::from(resume.1)),
                 Task::Build { site } => (3, site.index, site.generation),
+                Task::Garrison { building } => (4, building.index, building.generation),
             };
             h.write_u8(task_tag);
             h.write_u32(ta);
@@ -1262,6 +1331,18 @@ impl Sim {
                     h.write_u8(0);
                     h.write_i32(0);
                     h.write_i32(0);
+                }
+            }
+            match self.units.garrisoned_in[i] {
+                Some(bid) => {
+                    h.write_u8(1);
+                    h.write_u32(bid.index);
+                    h.write_u32(bid.generation);
+                }
+                None => {
+                    h.write_u8(0);
+                    h.write_u32(0);
+                    h.write_u32(0);
                 }
             }
         }
@@ -1304,6 +1385,11 @@ impl Sim {
                     h.write_i32(0);
                     h.write_i32(0);
                 }
+            }
+            h.write_u8(self.buildings.garrison[i].len() as u8);
+            for uid in &self.buildings.garrison[i] {
+                h.write_u32(uid.index);
+                h.write_u32(uid.generation);
             }
         }
         for r in &self.resources {
@@ -1441,7 +1527,16 @@ impl Sim {
             self.units.task[i] == Task::None
                 && self.units.move_target[i].is_none()
                 && self.units.combat_target[i].is_none()
+                && self.units.garrisoned_in[i].is_none()
         })
+    }
+
+    /// How many units shelter inside this building.
+    pub fn building_garrison(&self, id: SlotId) -> Option<usize> {
+        self.buildings
+            .slots
+            .is_live(id)
+            .then(|| self.buildings.garrison[id.index as usize].len())
     }
 
     pub fn unit_attack_moving(&self, id: SlotId) -> Option<bool> {
@@ -1459,15 +1554,19 @@ impl Sim {
     }
 
     pub fn units_render(&self) -> impl Iterator<Item = (SlotId, UnitType, u8, Vec2Fx)> + '_ {
-        self.units.slots.iter_live().map(|id| {
-            let i = id.index as usize;
-            (
-                id,
-                self.units.utype[i],
-                self.units.player[i],
-                self.units.pos[i],
-            )
-        })
+        self.units
+            .slots
+            .iter_live()
+            .filter(|id| self.units.garrisoned_in[id.index as usize].is_none())
+            .map(|id| {
+                let i = id.index as usize;
+                (
+                    id,
+                    self.units.utype[i],
+                    self.units.player[i],
+                    self.units.pos[i],
+                )
+            })
     }
 
     pub fn buildings_render(
@@ -1572,6 +1671,50 @@ impl Sim {
                     }
                 }
             }
+            CommandKind::Garrison { units, building } => {
+                if !self.owns_building(cmd.player, *building)
+                    || !self.buildings.complete[building.index as usize]
+                {
+                    return;
+                }
+                let btype = self.buildings.btype[building.index as usize];
+                if self.data.building(btype).garrison_capacity == 0 {
+                    return;
+                }
+                for id in units {
+                    if self.owns_unit(cmd.player, *id) {
+                        let i = id.index as usize;
+                        self.units.task[i] = Task::Garrison {
+                            building: *building,
+                        };
+                        self.units.move_target[i] = None;
+                        self.units.work_timer[i] = 0;
+                        self.units.combat_target[i] = None;
+                        self.units.attack_move[i] = None;
+                    }
+                }
+            }
+            CommandKind::Ungarrison { building } => {
+                if !self.owns_building(cmd.player, *building) {
+                    return;
+                }
+                let b = building.index as usize;
+                let (fw, fh) = self.data.building(self.buildings.btype[b]).footprint;
+                let anchor = self.buildings.anchor[b];
+                let list = std::mem::take(&mut self.buildings.garrison[b]);
+                let mut kept = Vec::new();
+                for uid in list {
+                    match self.free_tile_around(anchor, fw, fh) {
+                        Some((x, y)) => {
+                            let i = uid.index as usize;
+                            self.units.pos[i] = tile_center(x, y);
+                            self.units.garrisoned_in[i] = None;
+                        }
+                        None => kept.push(uid),
+                    }
+                }
+                self.buildings.garrison[b] = kept;
+            }
             CommandKind::Gather { units, tile } => {
                 let (tx, ty) = *tile;
                 if tx >= MAP_SIDE || ty >= MAP_SIDE || self.resource_at(tx, ty) == 0 {
@@ -1591,8 +1734,12 @@ impl Sim {
         }
     }
 
+    /// Commandable: alive, owned, and on the field. Sheltered units answer
+    /// to nothing but Ungarrison.
     fn owns_unit(&self, player: u8, id: SlotId) -> bool {
-        self.units.slots.is_live(id) && self.units.player[id.index as usize] == player
+        self.units.slots.is_live(id)
+            && self.units.player[id.index as usize] == player
+            && self.units.garrisoned_in[id.index as usize].is_none()
     }
 
     fn owns_building(&self, player: u8, id: SlotId) -> bool {
@@ -1665,12 +1812,16 @@ impl Sim {
             units
                 .slots
                 .iter_live()
+                .filter(|id| units.garrisoned_in[id.index as usize].is_none())
                 .map(|id| (id.index, units.pos[id.index as usize])),
         );
         let sep_radius = Fx::from_bits(SEPARATION_RADIUS_RAW);
         let live: Vec<u32> = units.slots.iter_live().map(|id| id.index).collect();
         for i in live {
             let i = i as usize;
+            if units.garrisoned_in[i].is_some() {
+                continue;
+            }
             let pos = units.pos[i];
             // Push is mutual: idle units also yield to separation, otherwise
             // a parked unit becomes an immovable wall for its own team.
@@ -1838,6 +1989,14 @@ impl Sim {
         anchor: TilePos,
     ) -> SlotId {
         self.spawn_building(btype, player, anchor)
+    }
+
+    pub(crate) fn test_set_garrisoned(&mut self, row: usize, v: Option<SlotId>) {
+        self.units.garrisoned_in[row] = v;
+    }
+
+    pub(crate) fn test_push_garrison(&mut self, row: usize, id: SlotId) {
+        self.buildings.garrison[row].push(id);
     }
 
     pub(crate) fn test_set_attack_move(&mut self, row: usize, v: Option<Vec2Fx>) {
@@ -2686,6 +2845,232 @@ mod tests {
         let mut s = sim();
         s.test_set_result(Some(MatchResult::Winner(1)));
         assert_ne!(s.state_hash(), base, "match result not hashed");
+    }
+
+    fn garrison_cmd(player: u8, units: Vec<SlotId>, building: SlotId) -> PlayerCommand {
+        PlayerCommand {
+            player,
+            kind: CommandKind::Garrison { units, building },
+        }
+    }
+
+    fn ungarrison_cmd(player: u8, building: SlotId) -> PlayerCommand {
+        PlayerCommand {
+            player,
+            kind: CommandKind::Ungarrison { building },
+        }
+    }
+
+    fn tc_of(s: &Sim, player: u8) -> (SlotId, TilePos) {
+        s.buildings_render()
+            .find(|(_, bt, pl, _, _)| *bt == BuildingType::TownCenter && *pl == player)
+            .map(|(id, _, _, a, _)| (id, a))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_unit_walks_in_garrisons_and_comes_back_out() {
+        let mut s = sim();
+        let (tc, a) = tc_of(&s, 0);
+        let m = s.test_spawn_unit(UnitType::Militia, 0, tile_center(a.x + 8, a.y + 8));
+        let pop0 = s.player(0).pop_used;
+        s.tick(&[garrison_cmd(0, vec![m], tc)]);
+        for _ in 0..600 {
+            s.tick(&[]);
+            if s.building_garrison(tc) == Some(1) {
+                break;
+            }
+        }
+        assert_eq!(s.building_garrison(tc), Some(1), "militia must walk in");
+        assert!(
+            !s.units_render().any(|(id, ..)| id == m),
+            "garrisoned units leave the field"
+        );
+        assert!(s.unit_hp(m).is_some(), "but they stay alive");
+        assert_eq!(s.player(0).pop_used, pop0, "and keep their pop");
+        s.tick(&[ungarrison_cmd(0, tc)]);
+        s.tick(&[]);
+        assert_eq!(s.building_garrison(tc), Some(0));
+        let out = s.units_render().find(|(id, ..)| *id == m);
+        assert!(out.is_some(), "ungarrisoned units return to the field");
+        let (_, _, _, pos) = out.unwrap();
+        let (tx, ty) = tile_of(pos);
+        assert!(
+            tx.abs_diff(a.x).max(ty.abs_diff(a.y)) <= 5,
+            "they appear around the building"
+        );
+    }
+
+    #[test]
+    fn garrison_respects_capacity() {
+        let mut s = sim();
+        let (tc, a) = tc_of(&s, 0);
+        let cap = usize::from(
+            GameData::load()
+                .building(BuildingType::TownCenter)
+                .garrison_capacity,
+        );
+        let units: Vec<SlotId> = (0..cap + 2)
+            .map(|k| {
+                s.test_spawn_unit(
+                    UnitType::Militia,
+                    0,
+                    tile_center(a.x + 4 + (k % 3) as u16, a.y + 4 + (k / 3) as u16),
+                )
+            })
+            .collect();
+        s.tick(&[garrison_cmd(0, units.clone(), tc)]);
+        for _ in 0..800 {
+            s.tick(&[]);
+        }
+        assert_eq!(s.building_garrison(tc), Some(cap), "capacity is a wall");
+        let outside = units
+            .iter()
+            .filter(|id| s.units_render().any(|(uid, ..)| uid == **id))
+            .count();
+        assert_eq!(outside, 2, "the overflow stays on the field");
+    }
+
+    #[test]
+    fn garrisoned_units_cannot_be_hit() {
+        let mut s = sim();
+        let (tc, a) = tc_of(&s, 0);
+        let v = s.test_spawn_unit(UnitType::Villager, 0, tile_center(a.x + 4, a.y + 1));
+        let raider = s.test_spawn_unit(UnitType::Militia, 1, tile_center(a.x + 6, a.y + 1));
+        s.tick(&[
+            attack_cmd(1, vec![raider], CombatTarget::Unit(v)),
+            garrison_cmd(0, vec![v], tc),
+        ]);
+        let hp0 = s.unit_hp(v).unwrap();
+        for _ in 0..400 {
+            s.tick(&[]);
+        }
+        assert_eq!(s.building_garrison(tc), Some(1), "villager made it inside");
+        assert_eq!(s.unit_hp(v), Some(hp0), "sheltered units take no hits");
+    }
+
+    #[test]
+    fn a_garrisoned_town_center_shoots_and_an_empty_one_does_not() {
+        let mut s = sim();
+        let (tc, a) = tc_of(&s, 0);
+        // Park the starting scout far away: only the town center may shoot.
+        let own_scout = s
+            .units_render()
+            .find(|(_, ut, pl, _)| *ut == UnitType::Scout && *pl == 0)
+            .map(|(id, ..)| id)
+            .unwrap();
+        s.test_set_unit_pos(own_scout.index as usize, tile_center(5, 5));
+        let scout = s.test_spawn_unit(UnitType::Scout, 1, tile_center(a.x + 4, a.y + 4));
+        let hp0 = s.unit_hp(scout).unwrap();
+        for _ in 0..200 {
+            s.tick(&[]);
+        }
+        assert_eq!(
+            s.unit_hp(scout),
+            Some(hp0),
+            "an empty town center holds fire"
+        );
+        let vills: Vec<SlotId> = s.live_unit_ids(0).into_iter().take(3).collect();
+        s.tick(&[garrison_cmd(0, vills, tc)]);
+        for _ in 0..600 {
+            s.tick(&[]);
+            if s.unit_hp(scout).is_none_or(|hp| hp < hp0) {
+                return;
+            }
+        }
+        panic!("a garrisoned town center must shoot the raider");
+    }
+
+    #[test]
+    fn the_garrison_dies_with_its_building_and_defeat_follows() {
+        let mut s = sim();
+        let (tc, a) = tc_of(&s, 1);
+        // Every player-1 unit hides in the town center; player 0 razes it.
+        let p1_units = s.live_unit_ids(1);
+        s.tick(&[garrison_cmd(1, p1_units.clone(), tc)]);
+        for _ in 0..600 {
+            s.tick(&[]);
+            if s.building_garrison(tc) == Some(p1_units.len()) {
+                break;
+            }
+        }
+        assert_eq!(s.building_garrison(tc), Some(p1_units.len()));
+        assert_eq!(s.result(), None, "hidden villagers postpone defeat");
+        let rams: Vec<SlotId> = (0..4)
+            .map(|k| s.test_spawn_unit(UnitType::Ram, 0, tile_center(a.x + 4, a.y + k)))
+            .collect();
+        s.tick(&[attack_cmd(0, rams, CombatTarget::Building(tc))]);
+        for _ in 0..8000 {
+            s.tick(&[]);
+            if s.building_hp(tc).is_none() {
+                break;
+            }
+        }
+        assert!(s.building_hp(tc).is_none(), "the town center must fall");
+        for id in &p1_units {
+            assert!(s.unit_hp(*id).is_none(), "the garrison dies with it");
+        }
+        s.tick(&[]);
+        assert_eq!(s.result(), Some(MatchResult::Winner(0)));
+    }
+
+    #[test]
+    fn commands_to_garrisoned_units_are_noops() {
+        let mut a = sim();
+        let mut b = sim();
+        let (tc, anchor) = tc_of(&a, 0);
+        let ma = a.test_spawn_unit(
+            UnitType::Militia,
+            0,
+            tile_center(anchor.x + 4, anchor.y + 4),
+        );
+        let mb = b.test_spawn_unit(
+            UnitType::Militia,
+            0,
+            tile_center(anchor.x + 4, anchor.y + 4),
+        );
+        a.tick(&[garrison_cmd(0, vec![ma], tc)]);
+        b.tick(&[garrison_cmd(0, vec![mb], tc)]);
+        for _ in 0..300 {
+            a.tick(&[]);
+            b.tick(&[]);
+        }
+        assert_eq!(a.building_garrison(tc), Some(1));
+        b.tick(&[move_cmd(0, vec![mb], tile_center(5, 5))]);
+        a.tick(&[]);
+        for _ in 0..100 {
+            a.tick(&[]);
+            b.tick(&[]);
+        }
+        assert_eq!(
+            a.state_hash(),
+            b.state_hash(),
+            "orders cannot reach a sheltered unit"
+        );
+    }
+
+    #[test]
+    fn hash_is_sensitive_to_garrison_state() {
+        let base = sim().state_hash();
+        let mut s = sim();
+        s.test_set_garrisoned(
+            0,
+            Some(SlotId {
+                index: 0,
+                generation: 0,
+            }),
+        );
+        assert_ne!(s.state_hash(), base, "garrisoned_in not hashed");
+
+        let mut s = sim();
+        s.test_push_garrison(
+            0,
+            SlotId {
+                index: 3,
+                generation: 0,
+            },
+        );
+        assert_ne!(s.state_hash(), base, "building garrison not hashed");
     }
 
     fn completed_farm(s: &mut Sim) -> (SlotId, TilePos) {

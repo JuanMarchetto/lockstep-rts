@@ -671,6 +671,7 @@ enum PanelAction {
     AgeUp(SlotId),
     Stop,
     AttackMove,
+    Ungarrison(SlotId),
 }
 
 struct PanelButton {
@@ -717,6 +718,15 @@ fn panel_buttons(sim: &Sim, data: &GameData, me: u8, ui: &Ui) -> Vec<PanelButton
                     hotkey: 'A',
                     enabled: ps.food >= data.rules.age2_cost_food,
                     label: cost_label("Age II", data.rules.age2_cost_food, 0),
+                });
+            }
+            if data.building(bt).garrison_capacity > 0 {
+                out.push(PanelButton {
+                    x: 0.0,
+                    action: PanelAction::Ungarrison(b),
+                    hotkey: 'U',
+                    enabled: sim.building_garrison(b).unwrap_or(0) > 0,
+                    label: "Ungarrison".to_string(),
                 });
             }
         }
@@ -770,7 +780,16 @@ fn panel_info(sim: &Sim, data: &GameData, ui: &Ui) -> (String, String, String) {
             return Default::default();
         };
         let hp = sim.building_hp(b).unwrap_or(0);
-        let l2 = format!("hp {hp}/{}", data.building(bt).hp);
+        let cap = data.building(bt).garrison_capacity;
+        let l2 = if cap > 0 {
+            format!(
+                "hp {hp}/{}   garrison {}/{cap}",
+                data.building(bt).hp,
+                sim.building_garrison(b).unwrap_or(0)
+            )
+        } else {
+            format!("hp {hp}/{}", data.building(bt).hp)
+        };
         let l3 = if sim.building_complete(b) == Some(false) {
             "under construction".to_string()
         } else if let Some(Some(t)) = sim.building_researching(b) {
@@ -1207,6 +1226,10 @@ async fn main() {
                     },
                 }),
                 PanelAction::AttackMove => ui.attack_move_mode = true,
+                PanelAction::Ungarrison(building) => ui.pending.push(PlayerCommand {
+                    player: me,
+                    kind: CommandKind::Ungarrison { building },
+                }),
             }
         }
         if is_mouse_button_pressed(MouseButton::Left) {
@@ -1310,7 +1333,19 @@ async fn main() {
                     },
                 });
             } else if !ui.selection.is_empty() {
-                let kind = if let Some(target) = enemy_at(&sim, &data, me, w) {
+                let garrison_target = own_building_at(&sim, &data, me, w).filter(|b| {
+                    sim.building_complete(*b) == Some(true)
+                        && sim
+                            .buildings_render()
+                            .find(|(id, ..)| id == b)
+                            .is_some_and(|(_, bt, ..)| data.building(bt).garrison_capacity > 0)
+                });
+                let kind = if let Some(building) = garrison_target {
+                    CommandKind::Garrison {
+                        units: ui.selection.clone(),
+                        building,
+                    }
+                } else if let Some(target) = enemy_at(&sim, &data, me, w) {
                     CommandKind::Attack {
                         units: ui.selection.clone(),
                         target,
@@ -1619,6 +1654,12 @@ async fn main() {
                     draw_circle_lines(c.x, c.y, 8.0, 1.5, Color::from_rgba(220, 60, 60, 255));
                     draw_line(c.x - 11.0, c.y, c.x + 11.0, c.y, 1.0, RED);
                     draw_line(c.x, c.y - 11.0, c.x, c.y + 11.0, 1.0, RED);
+                }
+                PanelAction::Ungarrison(_) => {
+                    draw_circle_lines(c.x, c.y, 7.0, 1.5, SKYBLUE);
+                    draw_line(c.x, c.y - 3.0, c.x, c.y + 7.0, 1.5, SKYBLUE);
+                    draw_line(c.x - 4.0, c.y + 3.0, c.x, c.y + 7.0, 1.5, SKYBLUE);
+                    draw_line(c.x + 4.0, c.y + 3.0, c.x, c.y + 7.0, 1.5, SKYBLUE);
                 }
             }
             draw_text(

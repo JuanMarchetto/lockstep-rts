@@ -562,12 +562,14 @@ impl Bot {
 
         if !defending && t >= self.next_wave && military.len() >= self.profile.wave_size {
             self.next_wave = t + self.profile.wave_period;
-            let kind = self.hunt_target(sim, military.clone()).unwrap_or_else(|| {
-                CommandKind::AttackMove {
+            let (wx, wy) =
+                Self::near_walkable(sim, MAP_SIDE - 1 - tc_anchor.x, MAP_SIDE - 1 - tc_anchor.y);
+            let kind = self
+                .hunt_target(sim, military.clone())
+                .unwrap_or(CommandKind::AttackMove {
                     units: military.clone(),
-                    target: tile_center(MAP_SIDE - 1 - tc_anchor.x, MAP_SIDE - 1 - tc_anchor.y),
-                }
-            });
+                    target: tile_center(wx, wy),
+                });
             cmds.push(PlayerCommand { player: me, kind });
         }
 
