@@ -91,3 +91,46 @@ fn an_easy_bot_does_not_defend() {
         "the raider must survive easy"
     );
 }
+
+// The bot shelters workers in its town center under a real assault and releases
+// them afterward — a transient garrison, not a permanent turtle.
+#[cfg_attr(debug_assertions, ignore = "full bot matches only in release")]
+#[test]
+fn the_bot_garrisons_workers_under_assault_then_releases_them() {
+    let mut sheltered_then_released = false;
+    for seed in [20_260_709u64, 3, 8, 42, 314] {
+        let mut sim = Sim::new(SimConfig { seed });
+        let mut bots = [Bot::new(0), Bot::new(1)];
+        let mut peaked = false;
+        for _ in 0..34_000 {
+            let mut cmds = Vec::new();
+            for b in bots.iter_mut() {
+                cmds.extend(b.act(&sim));
+            }
+            sim.tick(&cmds);
+            let garrison = sim
+                .buildings_render()
+                .filter(|(_, bt, _, _, _)| *bt == BuildingType::TownCenter)
+                .filter_map(|(id, _, _, _, _)| sim.building_garrison(id))
+                .max()
+                .unwrap_or(0);
+            if garrison > 0 {
+                peaked = true;
+            } else if peaked {
+                // Sheltered at some point, now empty again: released.
+                sheltered_then_released = true;
+                break;
+            }
+            if sim.result().is_some() {
+                break;
+            }
+        }
+        if sheltered_then_released {
+            break;
+        }
+    }
+    assert!(
+        sheltered_then_released,
+        "the bot never sheltered workers and released them"
+    );
+}

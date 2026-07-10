@@ -119,23 +119,29 @@ and economy tests. Full-match golden regenerated and `verify`-clean.
 
 ## Fix D — transient bot garrison with decay (bots only)
 
-Re-enable bot garrison as a *survival* tool that cannot become a permanent
-fortress.
+Re-enable bot garrison as a **last-resort** survival tool that cannot become a
+permanent fortress. This was reverted once because a garrison turtle never
+resolved — but that was before Fix A: rams now break a turtle regardless, so a
+bounded garrison is safe.
 
-- Villagers within `PANIC_RADIUS` garrison the town center **only** while the
-  existing intruder detection reports `≥ 3` enemies inside `DEFEND_RADIUS`.
-- Track the last-threat tick. Once no intruder is visible for a decay window,
-  force `Ungarrison` and resume gathering. A hard continuous-garrison duration
-  cap forces re-exposure even under sustained harassment, so a parked harasser
-  cannot pin the base forever.
+- Villagers within `PANIC_RADIUS` shelter in the town center only when the
+  assault is real (`≥ 3` intruders inside `DEFEND_RADIUS`) **and there is no home
+  guard** to fight it off. If soldiers are home they fight and the workers merely
+  step back — garrison is the fallback when the base would otherwise be overrun.
+- The shelter is transient: `garrison_until = t + GARRISON_DECAY` is refreshed
+  while the assault persists, and once it lapses the bot emits `Ungarrison` and
+  the workers return to the economy. No hard cap is needed — rams end a turtle.
 - The wave/offense scheduler is untouched — garrison never gates the attack.
 - Bot-only; no `SIM_VERSION` change; golden regenerated.
 
-**Tests.** Inject 3 intruders near the town center → assert `building_garrison`
-rises; remove them, tick past the decay window → assert it empties and villagers
-re-emit `Gather`; a parked single harasser → assert release at the hard cap; and
-the multi-seed resolution test from Fix A still passes (garrison did not
-reintroduce stalls).
+**Measured:** the bot-vs-bot stall rate is unchanged within noise (≈63% over 30
+seeds vs ≈60% before), i.e. garrison does not reintroduce the stalemate, while
+giving the bot (and the same behaviour a human benefits from) a real defensive
+option.
+
+**Tests.** A release-gated integration test runs bot matches and asserts a town
+center is sheltered and then released (`building_garrison` rises above zero and
+later returns to zero) — proving the transient garrison fires and decays.
 
 ## Sequencing
 

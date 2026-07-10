@@ -17,6 +17,9 @@ const FOOD_RESERVE: u32 = 60;
 const DEFEND_RADIUS: u16 = 14;
 /// Villagers this close to the intruder run for the town center.
 const PANIC_RADIUS: u16 = 7;
+/// Ticks a defensive garrison is held after the last real assault before the
+/// workers are released back to the economy.
+const GARRISON_DECAY: u32 = 250;
 
 /// Scripted build-order bot. Reads the sim through its public view and only
 /// targets what its player has explored; emits the same commands a human
@@ -66,6 +69,7 @@ pub struct Bot {
     scout_leg: usize,
     explore_leg: usize,
     recall_until: u32,
+    garrison_until: u32,
     profile: BotProfile,
 }
 
@@ -82,6 +86,7 @@ impl Bot {
             scout_leg: 0,
             explore_leg: 0,
             recall_until: 0,
+            garrison_until: 0,
             profile,
         }
     }
@@ -179,7 +184,8 @@ impl Bot {
                 })
                 .map(|(id, _)| *id)
                 .collect();
-            if !guard.is_empty() {
+            let guard_empty = guard.is_empty();
+            if !guard_empty {
                 cmds.push(PlayerCommand {
                     player: me,
                     kind: CommandKind::Attack {
@@ -187,7 +193,36 @@ impl Bot {
                         target: CombatTarget::Unit(threat),
                     },
                 });
-                if !panicked.is_empty() {
+            }
+            if !panicked.is_empty() {
+                if defending && guard_empty {
+                    // A real assault with no soldiers home: shelter the workers
+                    // inside the town center as a last resort. Its garrison
+                    // arrows thin the raiders, and the shelter is transient
+                    // (released once the raid decays), so it never becomes the
+                    // permanent turtle that stalled an earlier attempt — and
+                    // rams now break a turtle regardless.
+                    self.garrison_until = t + GARRISON_DECAY;
+                    cmds.push(PlayerCommand {
+                        player: me,
+                        kind: CommandKind::Garrison {
+                            units: panicked,
+                            building: tc_id,
+                        },
+                    });
+                } else if guard_empty {
+                    // A lone raider with no soldiers home: mob it rather than
+                    // die one by one while running.
+                    self.recall_until = t + 200;
+                    cmds.push(PlayerCommand {
+                        player: me,
+                        kind: CommandKind::Attack {
+                            units: panicked,
+                            target: CombatTarget::Unit(threat),
+                        },
+                    });
+                } else {
+                    // Soldiers are handling the raider: step the workers back.
                     let (hx, hy) = Self::near_walkable(sim, tc_anchor.x + 1, tc_anchor.y + 4);
                     cmds.push(PlayerCommand {
                         player: me,
@@ -197,17 +232,6 @@ impl Bot {
                         },
                     });
                 }
-            } else if !panicked.is_empty() {
-                // No soldiers home: threatened villagers mob the raider
-                // instead of dying one by one while running.
-                self.recall_until = t + 200;
-                cmds.push(PlayerCommand {
-                    player: me,
-                    kind: CommandKind::Attack {
-                        units: panicked,
-                        target: CombatTarget::Unit(threat),
-                    },
-                });
             }
         } else if t < self.recall_until {
             // The raid is over: mobbed villagers must not chase a faster
@@ -229,6 +253,16 @@ impl Bot {
                     },
                 });
             }
+        }
+
+        // Release the garrison once the raid has decayed: sheltered workers
+        // return to gathering and the town center stops being a fortress. The
+        // wave scheduler is never gated on this, so garrison is defense only.
+        if t >= self.garrison_until && sim.building_garrison(tc_id).is_some_and(|n| n > 0) {
+            cmds.push(PlayerCommand {
+                player: me,
+                kind: CommandKind::Ungarrison { building: tc_id },
+            });
         }
 
         // Regroup strays: a soldier that is neither idle, tasked,
