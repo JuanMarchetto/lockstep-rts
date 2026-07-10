@@ -1,38 +1,32 @@
-# SPEC E3 — 1v1 multiplayer over WebRTC
+# SPEC E3 — 1v1 multiplayer in the browser
 
-Two browsers (or native builds) play the same match through the `lockstep` crate over matchbox WebRTC datachannels. No accounts, no dedicated game server: a signaling server brokers the peer connection, then traffic is peer-to-peer.
+Two browsers (or native builds) play the same match through the `lockstep` crate. E3 ships a **WebSocket room relay** as the first real transport; the session layer is transport-agnostic by construction (SPEC-E2), so a WebRTC datachannel transport can replace it later without touching game or session code.
 
-## Scope
+Why not WebRTC now: the client is a miniquad/macroquad wasm build loaded by miniquad's own JS glue; WebRTC crates (matchbox) require wasm-bindgen's generated loader — the two cannot share a binary. A relay over plain WebSockets works in both worlds today, keeps the reliable+ordered contract the session expects, and matches how many shipped RTS games actually run their traffic. Peer-to-peer is a transport swap, not a redesign.
 
-In: a `net` crate adapting matchbox to `lockstep::Transport`, room-based pairing, the seed/version handshake, client integration (lobby wait state, in-match desync banner), native + wasm builds.
+## Components
 
-Out: matchmaking, more than 2 players, reconnection, spectators (replays already cover watching), TURN relay configuration (LAN/same-network and most home NATs work with the default STUN).
+- `relay` (bin crate): a tiny room server. `ws://host:9345/<room>`; the first two sockets in a room are paired. On join, the relay sends one binary **hello frame** `[0xFE, player_id]` (0 = first joiner = lockstep host); every subsequent binary frame from one peer is forwarded verbatim to the other. On a disconnect the relay closes the counterpart socket after forwarding a **gone frame** `[0xFD]`. A third socket joining an occupied room is refused (close). No persistence, no auth, no TLS — a dev/demo relay, run alongside `matchbox`-style local tooling.
+- `net` (lib crate): `WsTransport` implementing `lockstep::Transport`.
+  - Native: `tungstenite` over a non-blocking `TcpStream`; no async runtime.
+  - wasm: a miniquad JS plugin (`js/net_shim.js`, vendored next to `mq_js_bundle.js`) exposing connect/state/send/recv over the browser `WebSocket`, bridged with `sapp-jsutils`. The same plugin exposes `location.search` so the client can read `?room=`.
+  - The hello frame resolves `local_player()`; the gone frame surfaces as a synthetic `Bye` from the remote player (the Transport contract from SPEC-E2). Sends before the socket opens are buffered in the transport.
+- Client integration: `--room NAME [--signal ws://…]` natively, `?room=NAME[&signal=…]` on wasm. Default signal endpoint: `ws://127.0.0.1:9345`.
 
-## Pairing and roles
+## Session flow
 
-- A match lives in a **room**: wasm reads `?room=NAME` from the URL, native takes `--room NAME`. Both peers connect to the signaling server and join the room.
-- matchbox delivers peer ids (UUIDs). With exactly two peers, both sort the two ids lexicographically: **the lower id is player 0 and the session host**. Deterministic, no negotiation round.
-- The host picks the seed (from entropy — the one place randomness is allowed, it happens before the deterministic boundary) and sends `Start { seed, app_version: SIM_VERSION, content_hash: data_hash() }` through the lockstep session. The guest refuses on mismatch and shows which side is stale.
-
-## Transport
-
-`net::MatchboxTransport` wraps `matchbox_socket::WebRtcSocket` with a single **reliable, ordered** channel — the contract `lockstep::Transport` expects. `send` broadcasts to the sole remote peer; `poll` drains the socket's receive queue. Socket maintenance (`update_peers`) happens inside `poll`; peer disconnect surfaces as a `PeerLeft` event through the session's `Bye`/timeout path.
-
-The signaling server URL defaults to `ws://127.0.0.1:3536/<room>` (a locally run `matchbox_server`) and is overridable via `?signal=` / `--signal`. The demo deliberately ships without a public default server.
-
-## Client integration
-
-- Mode select: a room argument switches the client from vs-bot to multiplayer; everything else (rendering, input, HUD) is shared.
-- Lobby: after joining the room the client renders a "waiting for opponent — room NAME" screen, pumping the socket until the second peer arrives and `Started { seed }` fires; then both construct `Sim::new(seed)` and enter the normal loop.
-- Loop coupling (the tick accumulator is unchanged): each frame the client pumps the session; when the accumulator owes a tick and the current turn's inputs are available, it steps; locally issued commands go to `submit_local` as replay-encoded bytes instead of straight into `sim.tick`. Every `hash_period` ticks it calls `report_hash`.
-- If the session stalls (peer behind / gone), the sim freezes on the current tick and the HUD shows "waiting for opponent"; `PeerLeft` ends the match with a banner. `Desync` shows a red banner with both hashes and freezes input — a desync is a bug, never something to play through.
+1. Both clients connect to the relay room and render "waiting for opponent — room NAME" while pumping the transport.
+2. When the hello assigns player 0, that client hosts: it draws the seed from entropy (the one permitted randomness, outside the deterministic boundary) and calls `start_local(seed)`; `SessionConfig` carries `app_version = SIM_VERSION` and `content_hash = data_hash()`.
+3. Both sides construct `Sim::new(seed)` on `Started` and enter the shared render/input loop (identical to vs-bot mode; the bot is simply absent and the opponent's commands arrive through the session).
+4. Loop coupling: the existing tick accumulator asks for ticks; the client steps the sim only through `try_step` turns (ticks_per_turn 2, input_delay 2, hash_period 20). Local commands are `encode_batch`-ed and `submit_local`-ed; an empty payload means "no commands" and is never decoded. Every hash-period tick the client calls `report_hash`.
+5. Stall (peer slow/gone): the sim freezes on the current tick, HUD shows "waiting for opponent". `PeerLeft` ends the match with a banner. `Desync` shows both hashes and freezes input — a desync is a bug, never something to play through. `VersionMismatch`/`ConfigMismatch` render which side is stale.
 
 ## Command bytes on the wire
 
-A turn's local input payload is the concatenated strict encoding of that turn's `PlayerCommand`s — the exact record encoding the replay format uses (shared codec in sim-core, no second serializer). Decode failures from the remote count as `ProtocolViolation` and freeze the match like a desync. Payloads are capped by `lockstep::MAX_PAYLOAD`; the client drops (and logs) local commands past the cap — at 16 KiB per 100 ms that bound is unreachable by honest play.
+A turn's payload is `sim_core::replay::encode_batch` of that turn's local commands — the replay record codec, no second serializer. Remote payloads that fail `decode_batch`, or remote commands whose `player` field is not the remote's player id, freeze the match like a desync (cheating guard: peers only speak for themselves, enforced above the sim). Payloads are capped by `lockstep::MAX_PAYLOAD`; the client drops-and-logs past the cap — unreachable by honest play at 16 KiB per 100 ms.
 
 ## Testing
 
-- `net` framing/role logic (peer-id ordering → player id, handshake sequencing) is pure and unit-tested; socket I/O is a thin edge.
-- The lockstep session semantics are already covered by Gate G3 (SPEC-E2) over the in-memory pair — the matchbox adapter adds no scheduling logic.
-- Live WebRTC is exercised by a scripted local QA run: `matchbox_server` + two headless browser tabs in one room; assert both reach the in-match state and their HUD debug hashes agree while commands flow. CI builds `net` for native and wasm32 but does not open sockets.
+- Relay room logic (pairing, hello assignment, forwarding, refusal, gone frames) is factored free of sockets and unit-tested; the socket loop is a thin shell.
+- `net` role/framing logic (hello parse, buffering before open, synthetic Bye) is unit-tested against a fake socket; the session semantics above it are already covered by Gate G3.
+- Live QA (scripted, not CI): `relay` + two headless browser tabs in one room — both reach the in-match state, commands flow both ways, HUD debug hashes agree. CI builds `net` and `client` for native and wasm32 and runs the unit layer; it opens no sockets.
