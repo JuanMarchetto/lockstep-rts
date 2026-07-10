@@ -58,27 +58,47 @@ elsewhere and tunnel just the relay.)
 
 ## Option B — persistent free hosting
 
-**Client (static):** Cloudflare Pages, Netlify, or GitHub Pages — all host a
-static folder for free with `https`. Point the build at `dist/` (build command
-none, output directory `dist`). GitHub Pages on a private repo needs a paid
-plan, so use a public `gh-pages` branch containing only `dist/`, or use
-Cloudflare Pages / Netlify (no such restriction).
+`dist/` is committed, so a static host serves it with no build step. `client.wasm`
+must be rebuilt and committed when the sim or client changes (the two commands
+under "Build the client" above).
 
-**Relay (WebSocket server):** a `Dockerfile` at the repo root builds it and runs
-`relay` binding `$PORT`. Any container host that injects `$PORT` and terminates
-TLS works:
+### 1. Client (static) — anyone can play vs the bot, no relay needed
 
-- **Render** (free web service): connect the repo, it builds the Dockerfile,
-  gives a `wss://<name>.onrender.com` URL. Caveat: the free tier spins the
-  service down after ~15 min idle, so the first connection after a pause waits
-  ~30 s for a cold start. Fine for casual testing.
-- **Koyeb / Railway**: same shape (Dockerfile, injected `$PORT`, `wss` URL).
-  Check the current free allowance — these change often.
-- **Fly.io**: works via the Dockerfile but no longer has an always-free tier;
-  it is pay-as-you-go with a small trial.
+**Cloudflare Pages** (or Netlify): create the project from this repo, set
 
-Free tiers move around — verify the current limits before relying on one. For a
-quick session with one friend, Option A is the least friction.
+- Build command: *(none)*
+- Output / publish directory: `dist`
+
+You get `https://<name>.pages.dev`. Opening it plays a solo game vs the bot —
+so others can test the bot while you are away with just this, no relay. (GitHub
+Pages also works but needs a paid plan for a private repo; Cloudflare Pages and
+Netlify have no such limit.)
+
+### 2. Relay (WebSocket) — for 1v1
+
+`render.yaml` at the repo root is a Render Blueprint. In Render: **New + →
+Blueprint → connect this repo**. It builds the root `Dockerfile`, injects
+`$PORT` (the relay binds it), terminates TLS, and gives
+`wss://<name>.onrender.com`. The relay answers `200` on `GET /` so Render's
+health check passes.
+
+Then share `https://<name>.pages.dev/?signal=wss://<name>.onrender.com&room=abc`.
+
+(Koyeb / Railway take the same `Dockerfile`; Fly.io works too but is no longer
+free. Verify current free allowances — they change often.)
+
+### 3. Keeping the relay awake
+
+Render's free tier sleeps after ~15 min idle (a first connection then waits ~30 s
+to cold-start). To keep it warm, point a free uptime pinger at the relay's
+`GET /` every 5 min:
+
+- **UptimeRobot** (free): add an HTTP(s) monitor for `https://<name>.onrender.com/`,
+  interval 5 min. It sees the `200` and the request itself wakes the service.
+
+Do **not** use a GitHub Actions cron for this on a private repo — a ping every
+10 min burns past the 2000 free Actions minutes/month. An external pinger does
+not touch them.
 
 ## Notes
 

@@ -49,7 +49,36 @@ fn main() {
     }
 }
 
+fn is_websocket_upgrade(stream: &TcpStream) -> bool {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let mut buf = [0u8; 1024];
+    let n = stream.peek(&mut buf).unwrap_or(0);
+    // Header names/tokens are case-insensitive; the Upgrade token is "websocket".
+    buf[..n]
+        .windows(9)
+        .any(|w| w.eq_ignore_ascii_case(b"websocket"))
+}
+
+fn respond_health(mut stream: TcpStream) -> Result<(), Box<Error>> {
+    use std::io::Write;
+    let body = "relay alive\n";
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    Ok(())
+}
+
 fn serve(stream: TcpStream, rooms: Arc<Mutex<Rooms>>, id: u64) -> Result<(), Box<Error>> {
+    // A plain (non-WebSocket) request is a health check or a keep-alive ping
+    // (Render's port probe, an uptime monitor). Peek without consuming; if it is
+    // not a WebSocket upgrade, answer a tiny 200 and close instead of failing
+    // the handshake, so the host sees the relay as live.
+    if !is_websocket_upgrade(&stream) {
+        return respond_health(stream);
+    }
+
     let mut room_name = String::new();
     let config = WebSocketConfig {
         max_message_size: Some(MAX_MESSAGE),

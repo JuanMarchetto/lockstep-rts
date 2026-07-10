@@ -1,0 +1,14 @@
+# Render Blueprint: deploys the WebSocket relay as a free Docker web service.
+# In the Render dashboard: New + -> Blueprint -> connect this repo. Render reads
+# this file, builds the root Dockerfile, injects $PORT (the relay binds it),
+# terminates TLS, and gives a wss://<name>.onrender.com URL for ?signal=.
+# Free tier spins down after ~15 min idle; the relay answers 200 on GET / so a
+# health check and an uptime pinger both see it live.
+services:
+  - type: web
+    name: lockstep-relay
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /
+    autoDeploy: true

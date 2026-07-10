@@ -1,5 +1,4 @@
 /target
-/dist
 /pkg
 *.br
 .gstack/
