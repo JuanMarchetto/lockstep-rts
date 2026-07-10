@@ -25,17 +25,23 @@ Marginal cost ~zero: the determinism that lockstep already requires provides it.
 
 ## Status (2026-07-09)
 
-E0 implemented (see SPEC-E0.md): deterministic `sim-core` built with strict TDD (54 tests), replay format v0 with hash sidecars, headless `sim-runner`, macroquad client (136 KB brotli wasm) and the Gate G1 CI matrix.
+**Gate G1 closed**: identical `state_hash` tick by tick across native x86, wasmtime, Chrome, Firefox and Safari (CI matrix, all green).
 
-**Verified locally**: the 1,000-tick golden replay produces identical `state_hash` values tick by tick on native x86, wasmtime, Chrome and Firefox. Safari runs in CI on macOS.
+**E1 playable slice implemented** (see SPEC-E1.md): procedural symmetric maps, flow-field pathfinding (400 units at 0.2 ms/tick — Gate G2 met 12x over), villager economy (gather / drop-off / construction / production / pop), armor-class combat with the counter triangle, age-up research, per-player fog of war, scripted AI bots, and a playable client versus the bot (197 KB brotli wasm). The flagship golden is a complete 28,000-tick bot-vs-bot match — 55 KB replay, hash-verified across all five environments. 120+ tests.
+
+Pending in E1: art identity (currently deliberate flat shapes; G-arte gate), audio, AttackMove, formation polish.
 
 ## Workspace
 
 | Crate | Role |
 |---|---|
-| `sim-core` | Pure deterministic simulation: fixed-point math, seeded RNG, commands, movement, state hash, replay format |
+| `fxmath` | Fixed-point vector math (I16F16, integer-exact magnitudes) |
+| `pathing` | Nav grid, bucket-queue Dijkstra integration fields, flow fields, steering separation |
+| `sim-data` | All balance as RON data: units, buildings, game rules |
+| `sim-core` | Pure deterministic simulation: terrain, entities, economy, combat, fog, replay format |
+| `bots` | Scripted AI reading the player-visible state, emitting regular commands |
 | `sim-runner` | Headless CLI (`record` / `run` / `verify`), compiles to native and wasm32-wasip1 |
-| `client` | macroquad renderer: 20 Hz sim, 60 fps interpolated render, click-to-move |
+| `client` | Playable macroquad client: selection, smart commands, build ghost, minimap, fog |
 
 ## Documentation
 
@@ -47,6 +53,7 @@ Product/strategy design documents are maintained privately; technical specs are 
 
 ## Next actions
 
-1. Gate G1: green CI matrix across the 5 environments. ✅ (2026-07-09)
-2. Writeup #1 ("same replay, same hash, every browser") with the green CI matrix as evidence.
-3. E1 — pathing (flow fields), economy, combat.
+1. Writeup #1 ("same replay, same hash, every browser") with the green CI matrix as evidence.
+2. Art identity decision (G-arte gate), then client polish.
+3. E2 — extract the `lockstep` crate (turn scheduler, transport trait) for crates.io.
+4. E3 — 1v1 multiplayer over WebRTC datachannels.
