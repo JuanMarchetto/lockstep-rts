@@ -1153,6 +1153,12 @@ async fn main() {
                     kind: CommandKind::AgeUp { building: b },
                 });
             }
+            if is_key_pressed(KeyCode::U) {
+                ui.pending.push(PlayerCommand {
+                    player: me,
+                    kind: CommandKind::Ungarrison { building: b },
+                });
+            }
         }
         if !selected_villagers(&sim, &ui).is_empty() {
             for (key, bt) in [
@@ -1392,6 +1398,14 @@ async fn main() {
             acc -= TICK_DT;
             fog_age += 1;
             terrain_age += 1;
+        }
+        // Drop units that left the field (died or garrisoned) from the
+        // selection and its control groups, so the panel never counts ghosts.
+        let on_field: std::collections::BTreeSet<u32> =
+            sim.units_render().map(|(id, ..)| id.index).collect();
+        ui.selection.retain(|id| on_field.contains(&id.index));
+        for g in &mut ui.groups {
+            g.retain(|id| on_field.contains(&id.index));
         }
         let alpha = acc / TICK_DT;
         if fog_age >= 5 {
