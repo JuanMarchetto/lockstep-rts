@@ -61,23 +61,170 @@ impl Ui {
     }
 }
 
+/// Sub-pixels per tile: enough for a tree, a berry bush or a wave to read
+/// as what it is. Rebuilt periodically so depleted resources fade to ground.
+const TERRAIN_SUB: u32 = 4;
+
 fn terrain_texture(sim: &Sim) -> Texture2D {
-    let side = usize::from(MAP_SIDE);
+    let side = u32::from(MAP_SIDE) * TERRAIN_SUB;
     let mut img = Image::gen_image_color(side as u16, side as u16, BLACK);
-    for y in 0..MAP_SIDE {
-        for x in 0..MAP_SIDE {
-            let c = match sim.terrain().tile(x, y) {
-                Tile::Grass => Color::from_rgba(46, 58, 38, 255),
-                Tile::Forest => Color::from_rgba(24, 44, 24, 255),
-                Tile::Berries => Color::from_rgba(120, 44, 64, 255),
-                Tile::Water => Color::from_rgba(30, 52, 92, 255),
+    let grass_a = Color::from_rgba(46, 58, 38, 255);
+    let grass_b = Color::from_rgba(42, 53, 35, 255);
+    let canopy = Color::from_rgba(18, 38, 18, 255);
+    let trunk = Color::from_rgba(72, 52, 30, 255);
+    let bush = Color::from_rgba(28, 46, 26, 255);
+    let berry = Color::from_rgba(205, 60, 92, 255);
+    let water = Color::from_rgba(30, 52, 92, 255);
+    let wave = Color::from_rgba(52, 80, 128, 255);
+    for y in 0..u32::from(MAP_SIDE) {
+        for x in 0..u32::from(MAP_SIDE) {
+            let tile = sim.terrain().tile(x as u16, y as u16);
+            let alive = sim.resource_at(x as u16, y as u16) > 0;
+            let base = match tile {
+                Tile::Water => water,
+                Tile::Forest if alive => Color::from_rgba(30, 46, 28, 255),
+                _ if (x + y) % 2 == 0 => grass_a,
+                _ => grass_b,
             };
-            img.set_pixel(u32::from(x), u32::from(y), c);
+            let (px, py) = (x * TERRAIN_SUB, y * TERRAIN_SUB);
+            for sy in 0..TERRAIN_SUB {
+                for sx in 0..TERRAIN_SUB {
+                    img.set_pixel(px + sx, py + sy, base);
+                }
+            }
+            match tile {
+                Tile::Forest if alive => {
+                    for (sx, sy) in [
+                        (1, 0),
+                        (2, 0),
+                        (0, 1),
+                        (1, 1),
+                        (2, 1),
+                        (3, 1),
+                        (1, 2),
+                        (2, 2),
+                    ] {
+                        img.set_pixel(px + sx, py + sy, canopy);
+                    }
+                    img.set_pixel(px + 1, py + 3, trunk);
+                    img.set_pixel(px + 2, py + 3, trunk);
+                }
+                Tile::Berries if alive => {
+                    for (sx, sy) in [(1, 1), (2, 1), (1, 2), (2, 2), (0, 2), (3, 2)] {
+                        img.set_pixel(px + sx, py + sy, bush);
+                    }
+                    img.set_pixel(px + 1, py + 1, berry);
+                    img.set_pixel(px + 2, py + 2, berry);
+                    img.set_pixel(px + 3, py + 1, berry);
+                }
+                Tile::Water => {
+                    let off = (x % 2) * 2;
+                    img.set_pixel(px + off, py + 1, wave);
+                    img.set_pixel(px + (off + 1).min(3), py + 1, wave);
+                }
+                _ => {}
+            }
         }
     }
     let tex = Texture2D::from_image(&img);
     tex.set_filter(FilterMode::Nearest);
     tex
+}
+
+/// One identifying mark per building type, drawn over the base rectangle.
+fn building_glyph(bt: BuildingType, px: Vec2, size: Vec2) {
+    let dark = Color::from_rgba(24, 22, 20, 220);
+    let light = Color::from_rgba(245, 240, 225, 235);
+    let c = px + size / 2.0;
+    match bt {
+        BuildingType::TownCenter => {
+            draw_triangle(
+                vec2(px.x + 2.0, c.y - 2.0),
+                vec2(px.x + size.x - 2.0, c.y - 2.0),
+                vec2(c.x, px.y + 2.0),
+                dark,
+            );
+            draw_rectangle(c.x - 3.0, px.y + size.y - 9.0, 6.0, 8.0, dark);
+        }
+        BuildingType::House => {
+            draw_triangle(
+                vec2(px.x + 1.5, c.y + 2.0),
+                vec2(px.x + size.x - 1.5, c.y + 2.0),
+                vec2(c.x, px.y + 1.5),
+                dark,
+            );
+        }
+        BuildingType::Barracks => {
+            draw_line(
+                px.x + 4.0,
+                px.y + size.y - 5.0,
+                px.x + size.x - 5.0,
+                px.y + 4.0,
+                2.5,
+                light,
+            );
+            draw_line(
+                px.x + 4.0,
+                px.y + 4.0,
+                px.x + size.x - 5.0,
+                px.y + size.y - 5.0,
+                2.5,
+                dark,
+            );
+        }
+        BuildingType::ArcheryRange => {
+            draw_circle(c.x, c.y, size.x * 0.30, light);
+            draw_circle(c.x, c.y, size.x * 0.19, Color::from_rgba(200, 60, 60, 255));
+            draw_circle(c.x, c.y, size.x * 0.08, light);
+        }
+        BuildingType::Tower => {
+            for i in 0..3 {
+                let bx = px.x + 2.0 + i as f32 * (size.x - 7.0) / 2.0;
+                draw_rectangle(bx, px.y + 1.5, 3.0, 3.5, dark);
+            }
+            draw_rectangle_lines(
+                px.x + 3.0,
+                px.y + 6.5,
+                size.x - 6.0,
+                size.y - 8.5,
+                1.5,
+                dark,
+            );
+        }
+        BuildingType::Mill => {
+            let r = size.x * 0.42;
+            for k in 0..4 {
+                let a = std::f32::consts::FRAC_PI_4 + k as f32 * std::f32::consts::FRAC_PI_2;
+                draw_line(c.x, c.y, c.x + a.cos() * r, c.y + a.sin() * r, 2.5, light);
+            }
+            draw_circle(c.x, c.y, 2.2, dark);
+        }
+    }
+}
+
+/// One silhouette per unit type: circle villager, ring scout, square militia,
+/// triangle spearman, diamond archer, pentagon cavalry, slab ram.
+fn unit_marker(ut: UnitType, p: Vec2, color: Color) {
+    match ut {
+        UnitType::Villager => {
+            draw_circle(p.x, p.y, 2.6, color);
+            draw_circle(p.x, p.y, 1.2, DARKBROWN);
+        }
+        UnitType::Scout => draw_circle_lines(p.x, p.y, 3.0, 1.8, color),
+        UnitType::Militia => draw_rectangle(p.x - 2.8, p.y - 2.8, 5.6, 5.6, color),
+        UnitType::Spearman => draw_poly(p.x, p.y, 3, 4.2, -90.0, color),
+        UnitType::Archer => draw_poly(p.x, p.y, 4, 3.9, 0.0, color),
+        UnitType::Cavalry => draw_poly(p.x, p.y, 5, 4.4, -90.0, color),
+        UnitType::Ram => draw_rectangle(p.x - 4.5, p.y - 2.5, 9.0, 5.0, color),
+    }
+}
+
+fn unit_radius(ut: UnitType) -> f32 {
+    match ut {
+        UnitType::Ram => 5.0,
+        UnitType::Cavalry => 4.4,
+        _ => 3.2,
+    }
 }
 
 fn fog_texture(sim: &Sim, me: u8) -> Texture2D {
@@ -449,7 +596,8 @@ async fn main() {
         None => (0, 20_260_709, Opponent::Bot(Box::new(Bot::new(1)))),
     };
     let mut sim = Sim::new(SimConfig { seed });
-    let terrain_tex = terrain_texture(&sim);
+    let mut terrain_tex = terrain_texture(&sim);
+    let mut terrain_age = 0u32;
     let mut fog_tex = fog_texture(&sim, me);
     let mut fog_age = 0u32;
 
@@ -694,11 +842,16 @@ async fn main() {
             }
             acc -= TICK_DT;
             fog_age += 1;
+            terrain_age += 1;
         }
         let alpha = acc / TICK_DT;
         if fog_age >= 5 {
             fog_tex = fog_texture(&sim, me);
             fog_age = 0;
+        }
+        if terrain_age >= 20 {
+            terrain_tex = terrain_texture(&sim);
+            terrain_age = 0;
         }
 
         // ---- render ----
@@ -729,6 +882,7 @@ async fn main() {
             }
             draw_rectangle(px.x, px.y, size.x, size.y, color);
             draw_rectangle_lines(px.x, px.y, size.x, size.y, 2.0, DARKGRAY);
+            building_glyph(bt, px, size);
             let max_hp = data.building(bt).hp;
             if hp < max_hp {
                 let frac = hp as f32 / max_hp as f32;
@@ -753,13 +907,17 @@ async fn main() {
             }
             let p0 = prev.get(&id.index).map(|p| fxv(*p)).unwrap_or(fxv(pos));
             let p = p0.lerp(fxv(pos), alpha) * TILE_PX - cam_px;
-            let r = if ut == UnitType::Ram { 4.0 } else { 3.0 };
             if ui.selection.contains(&id) {
-                draw_circle_lines(p.x, p.y, r + 2.0, 1.5, WHITE);
+                draw_circle_lines(p.x, p.y, unit_radius(ut) + 2.0, 1.5, WHITE);
             }
-            draw_circle(p.x, p.y, r, PLAYER_COLORS[usize::from(pl)]);
-            if ut == UnitType::Villager {
-                draw_circle(p.x, p.y, 1.2, DARKBROWN);
+            unit_marker(ut, p, PLAYER_COLORS[usize::from(pl)]);
+            let base_hp = data.unit(ut).hp;
+            if let Some(hp) = sim.unit_hp(id)
+                && hp < base_hp
+            {
+                let frac = hp as f32 / base_hp as f32;
+                draw_rectangle(p.x - 4.0, p.y - 7.5, 8.0, 1.5, DARKGRAY);
+                draw_rectangle(p.x - 4.0, p.y - 7.5, 8.0 * frac, 1.5, GREEN);
             }
         }
 
@@ -796,6 +954,7 @@ async fn main() {
                 Color::from_rgba(220, 60, 60, 120)
             };
             draw_rectangle(px.x, px.y, size.x, size.y, color);
+            building_glyph(bt, px, size);
         }
 
         // attack-move cursor
@@ -833,6 +992,17 @@ async fn main() {
                 ..Default::default()
             },
         );
+        for (_, _, pl, a, _) in sim.buildings_render() {
+            if sim.is_explored(me, a.x, a.y) {
+                draw_rectangle(
+                    f32::from(a.x) * scale,
+                    view_h + f32::from(a.y) * scale * 0.55,
+                    3.0,
+                    3.0,
+                    PLAYER_COLORS[usize::from(pl)],
+                );
+            }
+        }
         for (_, _, pl, pos) in sim.units_render() {
             let (tx, ty) = tile_of(pos);
             if pl == me || sim.is_visible(me, tx, ty) {
@@ -865,6 +1035,37 @@ async fn main() {
             ps.age
         );
         draw_text(hud, MINIMAP_PX + 16.0, view_h + 24.0, 22.0, WHITE);
+        let sel_text = if let Some(b) = ui.selected_building {
+            sim.buildings_render()
+                .find(|(id, ..)| *id == b)
+                .map(|(_, bt, ..)| format!("{bt:?}"))
+                .unwrap_or_default()
+        } else if ui.selection.is_empty() {
+            String::new()
+        } else {
+            let mut counts = [0usize; sim_data::N_UNIT_TYPES];
+            for (uid, ut, ..) in sim.units_render() {
+                if ui.selection.contains(&uid) {
+                    counts[usize::from(ut.as_u8())] += 1;
+                }
+            }
+            sim_data::UNIT_TYPES
+                .iter()
+                .zip(counts)
+                .filter(|(_, n)| *n > 0)
+                .map(|(ut, n)| format!("{n} {ut:?}"))
+                .collect::<Vec<_>>()
+                .join("  ")
+        };
+        if !sel_text.is_empty() {
+            draw_text(
+                &sel_text,
+                MINIMAP_PX + 460.0,
+                view_h + 24.0,
+                18.0,
+                LIGHTGRAY,
+            );
+        }
         let help = if ui.selected_building.is_some() {
             "Q/W/E/R train   A age up   right-click rally"
         } else if !selected_villagers(&sim, &ui).is_empty() {
