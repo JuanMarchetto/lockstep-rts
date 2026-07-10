@@ -1,0 +1,11 @@
+[package]
+name = "lockstep"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic lockstep session layer: turn scheduling, input delay, desync detection. Game-agnostic, wasm-friendly."
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1"

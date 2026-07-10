@@ -35,6 +35,169 @@ pub enum ReplayError {
     TrailingBytes,
 }
 
+/// Standalone command-batch codec: `n u16 | (player u8, kind)*` with the
+/// exact per-command encoding replay records use — the network layer and
+/// the replay file speak the same bytes.
+pub fn encode_batch(cmds: &[PlayerCommand]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let n = u16::try_from(cmds.len()).expect("batch exceeds u16");
+    out.extend_from_slice(&n.to_le_bytes());
+    for cmd in cmds {
+        encode_command(&mut out, cmd);
+    }
+    out
+}
+
+pub fn decode_batch(bytes: &[u8]) -> Result<Vec<PlayerCommand>, ReplayError> {
+    let mut c = Cursor { b: bytes, off: 0 };
+    let n = c.u16()?;
+    let mut cmds = Vec::new();
+    for _ in 0..n {
+        cmds.push(decode_command(&mut c)?);
+    }
+    if c.off != bytes.len() {
+        return Err(ReplayError::TrailingBytes);
+    }
+    Ok(cmds)
+}
+
+fn encode_command(out: &mut Vec<u8>, cmd: &PlayerCommand) {
+    out.push(cmd.player);
+    match &cmd.kind {
+        CommandKind::Move { units, target } => {
+            out.push(0);
+            put_ids(out, units);
+            out.extend_from_slice(&target.x.to_bits().to_le_bytes());
+            out.extend_from_slice(&target.y.to_bits().to_le_bytes());
+        }
+        CommandKind::Stop { units } => {
+            out.push(1);
+            put_ids(out, units);
+        }
+        CommandKind::Gather { units, tile } => {
+            out.push(2);
+            put_ids(out, units);
+            out.extend_from_slice(&tile.0.to_le_bytes());
+            out.extend_from_slice(&tile.1.to_le_bytes());
+        }
+        CommandKind::Train { building, unit } => {
+            out.push(3);
+            out.extend_from_slice(&building.index.to_le_bytes());
+            out.extend_from_slice(&building.generation.to_le_bytes());
+            out.push(unit.as_u8());
+        }
+        CommandKind::CancelQueue { building, slot } => {
+            out.push(4);
+            out.extend_from_slice(&building.index.to_le_bytes());
+            out.extend_from_slice(&building.generation.to_le_bytes());
+            out.push(*slot);
+        }
+        CommandKind::SetRally { building, target } => {
+            out.push(5);
+            out.extend_from_slice(&building.index.to_le_bytes());
+            out.extend_from_slice(&building.generation.to_le_bytes());
+            out.extend_from_slice(&target.x.to_bits().to_le_bytes());
+            out.extend_from_slice(&target.y.to_bits().to_le_bytes());
+        }
+        CommandKind::Build {
+            units,
+            building,
+            anchor,
+        } => {
+            out.push(6);
+            put_ids(out, units);
+            out.push(building.as_u8());
+            out.extend_from_slice(&anchor.0.to_le_bytes());
+            out.extend_from_slice(&anchor.1.to_le_bytes());
+        }
+        CommandKind::Attack { units, target } => {
+            out.push(7);
+            put_ids(out, units);
+            let (tag, id) = match target {
+                CombatTarget::Unit(id) => (0u8, id),
+                CombatTarget::Building(id) => (1u8, id),
+            };
+            out.push(tag);
+            out.extend_from_slice(&id.index.to_le_bytes());
+            out.extend_from_slice(&id.generation.to_le_bytes());
+        }
+        CommandKind::AgeUp { building } => {
+            out.push(8);
+            out.extend_from_slice(&building.index.to_le_bytes());
+            out.extend_from_slice(&building.generation.to_le_bytes());
+        }
+        CommandKind::Repair { units, building } => {
+            out.push(9);
+            put_ids(out, units);
+            out.extend_from_slice(&building.index.to_le_bytes());
+            out.extend_from_slice(&building.generation.to_le_bytes());
+        }
+        CommandKind::AttackMove { units, target } => {
+            out.push(10);
+            put_ids(out, units);
+            out.extend_from_slice(&target.x.to_bits().to_le_bytes());
+            out.extend_from_slice(&target.y.to_bits().to_le_bytes());
+        }
+    }
+}
+
+fn decode_command(c: &mut Cursor) -> Result<PlayerCommand, ReplayError> {
+    let player = c.u8()?;
+    let kind = match c.u8()? {
+        0 => CommandKind::Move {
+            units: c.ids()?,
+            target: Vec2Fx::new(Fx::from_bits(c.i32()?), Fx::from_bits(c.i32()?)),
+        },
+        1 => CommandKind::Stop { units: c.ids()? },
+        2 => CommandKind::Gather {
+            units: c.ids()?,
+            tile: (c.u16()?, c.u16()?),
+        },
+        3 => CommandKind::Train {
+            building: c.slot_id()?,
+            unit: *sim_data::UNIT_TYPES
+                .get(usize::from(c.u8()?))
+                .ok_or(ReplayError::Limits)?,
+        },
+        4 => CommandKind::CancelQueue {
+            building: c.slot_id()?,
+            slot: c.u8()?,
+        },
+        5 => CommandKind::SetRally {
+            building: c.slot_id()?,
+            target: Vec2Fx::new(Fx::from_bits(c.i32()?), Fx::from_bits(c.i32()?)),
+        },
+        6 => CommandKind::Build {
+            units: c.ids()?,
+            building: *sim_data::BUILDING_TYPES
+                .get(usize::from(c.u8()?))
+                .ok_or(ReplayError::Limits)?,
+            anchor: (c.u16()?, c.u16()?),
+        },
+        7 => CommandKind::Attack {
+            units: c.ids()?,
+            target: match c.u8()? {
+                0 => CombatTarget::Unit(c.slot_id()?),
+                1 => CombatTarget::Building(c.slot_id()?),
+                _ => return Err(ReplayError::Limits),
+            },
+        },
+        8 => CommandKind::AgeUp {
+            building: c.slot_id()?,
+        },
+        9 => CommandKind::Repair {
+            units: c.ids()?,
+            building: c.slot_id()?,
+        },
+        10 => CommandKind::AttackMove {
+            units: c.ids()?,
+            target: Vec2Fx::new(Fx::from_bits(c.i32()?), Fx::from_bits(c.i32()?)),
+        },
+        _ => return Err(ReplayError::Limits),
+    };
+    Ok(PlayerCommand { player, kind })
+}
+
 fn put_ids(out: &mut Vec<u8>, ids: &[SlotId]) {
     let n = u16::try_from(ids.len()).expect("command unit list exceeds u16");
     out.extend_from_slice(&n.to_le_bytes());
@@ -57,83 +220,7 @@ impl Replay {
         out.extend_from_slice(&n_records.to_le_bytes());
         for (tick, cmd) in &self.records {
             out.extend_from_slice(&tick.to_le_bytes());
-            out.push(cmd.player);
-            match &cmd.kind {
-                CommandKind::Move { units, target } => {
-                    out.push(0);
-                    put_ids(&mut out, units);
-                    out.extend_from_slice(&target.x.to_bits().to_le_bytes());
-                    out.extend_from_slice(&target.y.to_bits().to_le_bytes());
-                }
-                CommandKind::Stop { units } => {
-                    out.push(1);
-                    put_ids(&mut out, units);
-                }
-                CommandKind::Gather { units, tile } => {
-                    out.push(2);
-                    put_ids(&mut out, units);
-                    out.extend_from_slice(&tile.0.to_le_bytes());
-                    out.extend_from_slice(&tile.1.to_le_bytes());
-                }
-                CommandKind::Train { building, unit } => {
-                    out.push(3);
-                    out.extend_from_slice(&building.index.to_le_bytes());
-                    out.extend_from_slice(&building.generation.to_le_bytes());
-                    out.push(unit.as_u8());
-                }
-                CommandKind::CancelQueue { building, slot } => {
-                    out.push(4);
-                    out.extend_from_slice(&building.index.to_le_bytes());
-                    out.extend_from_slice(&building.generation.to_le_bytes());
-                    out.push(*slot);
-                }
-                CommandKind::SetRally { building, target } => {
-                    out.push(5);
-                    out.extend_from_slice(&building.index.to_le_bytes());
-                    out.extend_from_slice(&building.generation.to_le_bytes());
-                    out.extend_from_slice(&target.x.to_bits().to_le_bytes());
-                    out.extend_from_slice(&target.y.to_bits().to_le_bytes());
-                }
-                CommandKind::Build {
-                    units,
-                    building,
-                    anchor,
-                } => {
-                    out.push(6);
-                    put_ids(&mut out, units);
-                    out.push(building.as_u8());
-                    out.extend_from_slice(&anchor.0.to_le_bytes());
-                    out.extend_from_slice(&anchor.1.to_le_bytes());
-                }
-                CommandKind::Attack { units, target } => {
-                    out.push(7);
-                    put_ids(&mut out, units);
-                    let (tag, id) = match target {
-                        CombatTarget::Unit(id) => (0u8, id),
-                        CombatTarget::Building(id) => (1u8, id),
-                    };
-                    out.push(tag);
-                    out.extend_from_slice(&id.index.to_le_bytes());
-                    out.extend_from_slice(&id.generation.to_le_bytes());
-                }
-                CommandKind::AgeUp { building } => {
-                    out.push(8);
-                    out.extend_from_slice(&building.index.to_le_bytes());
-                    out.extend_from_slice(&building.generation.to_le_bytes());
-                }
-                CommandKind::Repair { units, building } => {
-                    out.push(9);
-                    put_ids(&mut out, units);
-                    out.extend_from_slice(&building.index.to_le_bytes());
-                    out.extend_from_slice(&building.generation.to_le_bytes());
-                }
-                CommandKind::AttackMove { units, target } => {
-                    out.push(10);
-                    put_ids(&mut out, units);
-                    out.extend_from_slice(&target.x.to_bits().to_le_bytes());
-                    out.extend_from_slice(&target.y.to_bits().to_le_bytes());
-                }
-            }
+            encode_command(&mut out, cmd);
         }
         out
     }
@@ -173,60 +260,7 @@ impl Replay {
                 return Err(ReplayError::RecordOrder);
             }
             prev_tick = tick;
-            let player = c.u8()?;
-            let kind = match c.u8()? {
-                0 => CommandKind::Move {
-                    units: c.ids()?,
-                    target: Vec2Fx::new(Fx::from_bits(c.i32()?), Fx::from_bits(c.i32()?)),
-                },
-                1 => CommandKind::Stop { units: c.ids()? },
-                2 => CommandKind::Gather {
-                    units: c.ids()?,
-                    tile: (c.u16()?, c.u16()?),
-                },
-                3 => CommandKind::Train {
-                    building: c.slot_id()?,
-                    unit: *sim_data::UNIT_TYPES
-                        .get(usize::from(c.u8()?))
-                        .ok_or(ReplayError::Limits)?,
-                },
-                4 => CommandKind::CancelQueue {
-                    building: c.slot_id()?,
-                    slot: c.u8()?,
-                },
-                5 => CommandKind::SetRally {
-                    building: c.slot_id()?,
-                    target: Vec2Fx::new(Fx::from_bits(c.i32()?), Fx::from_bits(c.i32()?)),
-                },
-                6 => CommandKind::Build {
-                    units: c.ids()?,
-                    building: *sim_data::BUILDING_TYPES
-                        .get(usize::from(c.u8()?))
-                        .ok_or(ReplayError::Limits)?,
-                    anchor: (c.u16()?, c.u16()?),
-                },
-                7 => CommandKind::Attack {
-                    units: c.ids()?,
-                    target: match c.u8()? {
-                        0 => CombatTarget::Unit(c.slot_id()?),
-                        1 => CombatTarget::Building(c.slot_id()?),
-                        _ => return Err(ReplayError::Limits),
-                    },
-                },
-                8 => CommandKind::AgeUp {
-                    building: c.slot_id()?,
-                },
-                9 => CommandKind::Repair {
-                    units: c.ids()?,
-                    building: c.slot_id()?,
-                },
-                10 => CommandKind::AttackMove {
-                    units: c.ids()?,
-                    target: Vec2Fx::new(Fx::from_bits(c.i32()?), Fx::from_bits(c.i32()?)),
-                },
-                _ => return Err(ReplayError::Limits),
-            };
-            records.push((tick, PlayerCommand { player, kind }));
+            records.push((tick, decode_command(&mut c)?));
         }
         if c.off != bytes.len() {
             return Err(ReplayError::TrailingBytes);
@@ -383,6 +417,22 @@ mod tests {
     fn roundtrip_preserves_everything() {
         let r = sample();
         assert_eq!(Replay::decode(&r.encode()), Ok(r));
+    }
+
+    #[test]
+    fn batch_roundtrip_preserves_commands() {
+        let cmds: Vec<PlayerCommand> = sample().records.into_iter().map(|(_, c)| c).collect();
+        assert_eq!(decode_batch(&encode_batch(&cmds)), Ok(cmds));
+        assert_eq!(decode_batch(&encode_batch(&[])), Ok(vec![]));
+    }
+
+    #[test]
+    fn batch_decode_rejects_garbage_and_trailing_bytes() {
+        let cmds = vec![sample().records[0].1.clone()];
+        let mut bytes = encode_batch(&cmds);
+        bytes.push(0);
+        assert_eq!(decode_batch(&bytes), Err(ReplayError::TrailingBytes));
+        assert!(decode_batch(&[9]).is_err());
     }
 
     #[test]
@@ -610,6 +660,19 @@ mod prop_tests {
         #[test]
         fn roundtrip_is_identity(r in arb_replay()) {
             prop_assert_eq!(Replay::decode(&r.encode()), Ok(r));
+        }
+
+        #[test]
+        fn batch_roundtrip_is_identity(r in arb_replay()) {
+            let cmds: Vec<PlayerCommand> = r.records.into_iter().map(|(_, c)| c).collect();
+            prop_assert_eq!(decode_batch(&encode_batch(&cmds)), Ok(cmds));
+        }
+
+        #[test]
+        fn batch_decode_arbitrary_bytes_never_panics(
+            bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..2048),
+        ) {
+            let _ = decode_batch(&bytes);
         }
 
         #[test]

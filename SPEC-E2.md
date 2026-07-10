@@ -31,19 +31,24 @@ pub struct SessionConfig {
     pub local_player: PlayerId,
     pub n_players: u8, // E2 sessions are 1v1; the scheduler itself is N-player
     pub turn: TurnConfig,
+    pub app_version: u16,  // compared against the remote Start
+    pub content_hash: u64,
 }
 
 pub trait Transport {
     fn send(&mut self, msg: &[u8]);          // reliable, ordered, broadcast
     fn poll(&mut self) -> Option<Vec<u8>>;   // next received message
 }
+// Contract: implementations buffer sends until the link is up, and surface
+// a detected disconnect as a synthetic Bye frame from poll(). The session
+// itself owns no clock and no socket state.
 
 pub struct Session<T: Transport> { /* scheduler + transport + hash table */ }
 
 impl<T: Transport> Session<T> {
     pub fn new(cfg: SessionConfig, transport: T) -> Session<T>;
-    pub fn start_local(&mut self, seed: u64, app_version: u16, content_hash: u64); // host
-    pub fn submit_local(&mut self, bytes: &[u8]);       // accumulate until next step
+    pub fn start_local(&mut self, seed: u64);               // host side
+    pub fn submit_local(&mut self, bytes: &[u8]) -> bool;   // accumulate until next step; false if over MAX_PAYLOAD
     pub fn pump(&mut self);                             // drain transport into tables
     pub fn try_step(&mut self) -> Option<TurnInputs>;   // Some ⇒ execute one turn
     pub fn report_hash(&mut self, tick: u32, hash: u64);
@@ -52,9 +57,10 @@ impl<T: Transport> Session<T> {
 
 pub enum Event {
     Started { seed: u64 },
-    Stalled { turn: u32, waiting_on: PlayerId },
+    Stalled { turn: u32, waiting_on: PlayerId },   // edge-triggered per blocking (turn, player)
     Desync { tick: u32, ours: u64, theirs: u64 },
-    VersionMismatch { ours: u64, theirs: u64 },
+    VersionMismatch { ours: (u16, u64), theirs: (u16, u64) },
+    ConfigMismatch { field: &'static str, ours: u32, theirs: u32 },
     ProtocolViolation { reason: &'static str },
     PeerLeft { player: PlayerId },
 }
@@ -68,17 +74,28 @@ pub enum Event {
 tag u8:
   0 Input      { player u8, turn u32, len u16, payload [len]u8 }
   1 HashReport { player u8, tick u32, hash u64 }
-  2 Start      { protocol u16, player u8, seed u64, app_version u16, content_hash u64 }
+  2 Start      { protocol u16, player u8, seed u64, app_version u16, content_hash u64,
+                 n_players u8, ticks_per_turn u32, input_delay u32, hash_period u32 }
   3 Bye        { player u8 }
 ```
+
+The transport is message-oriented (one `send` = one frame); stream transports must add their own framing before this layer.
 
 Rules, mirroring the replay format discipline:
 
 - Decode of untrusted bytes returns typed errors, never panics (property-tested: arbitrary bytes, mutated valid frames).
-- Bounds: `len ≤ 16 KiB`, `turn ≤ MAX_TURN` (2^30). Violations surface as `ProtocolViolation`, the frame is dropped.
-- Duplicate `Input` for a `(player, turn)` already stored: identical payload is ignored, different payload is a `ProtocolViolation`.
-- `Input` claiming the local player id is a `ProtocolViolation` (peers only speak for themselves).
-- `Start`: guest compares `app_version`/`content_hash` with its own; mismatch → `VersionMismatch`, session refuses to step.
+- Bounds: `len ≤ 16 KiB`, `turn ≤ MAX_TURN` (2^30 — a session lifetime bound: years of play). The scheduler additionally accepts inputs at most `MAX_AHEAD` (256) turns past the pending turn, bounding table memory against a hostile or runaway sender. Violations surface as `ProtocolViolation`, the frame is dropped.
+- Every frame's `player` must be a valid id below `n_players` and never the local id (peers only speak for themselves); otherwise `ProtocolViolation`.
+- Duplicate `Input` for a `(player, turn)` already stored: identical payload is ignored, different payload is a `ProtocolViolation`. Redeliveries for already-stepped turns are silently dropped.
+- `HashReport.tick` must be a multiple of `hash_period`; anything else is a `ProtocolViolation` (keeps the cross-check table honest).
+
+## Start handshake
+
+- **The peer with `local_player == 0` hosts.** `start_local` on any other session is a `ProtocolViolation` no-op. `Start` frames must carry `player == 0`; a `Start` arriving at the host is a `ProtocolViolation` ("both peers claimed host").
+- A session is **idle** until started: `try_step` returns `None` and nothing is sent. `Input`/`HashReport` received while idle are `ProtocolViolation`s (an honest host's `Start` precedes everything on an ordered transport).
+- The guest validates `app_version`/`content_hash` (mismatch → `VersionMismatch`) and `n_players`/`ticks_per_turn`/`input_delay`/`hash_period` (mismatch → `ConfigMismatch` naming the field). On either refusal the guest sends `Bye` — the host sees `PeerLeft` instead of stalling undiagnosed — and never steps.
+- A repeated `Start` identical to the accepted one is ignored; one differing in any field is a `ProtocolViolation` (the first stands).
+- There is no start timeout in the crate (it owns no clock); the consumer times out on the absence of `Started`.
 
 ## Desync detection
 

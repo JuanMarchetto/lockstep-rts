@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 bots = { path = "../bots" }
 sim-core = { path = "../sim-core" }
+
+[dev-dependencies]
+lockstep = { path = "../lockstep" }

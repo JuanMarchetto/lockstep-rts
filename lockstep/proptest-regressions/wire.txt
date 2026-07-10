@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 704c85efc3da45d0220017e875f5a543167e75b6d509e58b7149f433e9c9cbe3 # shrinks to bytes = []
+cc 8f4b7c4698c47711e37bdd20c1ec7173d754b522773cad6b1b5f464ed72b1981 # shrinks to m = Input { player: 0, turn: 0, payload: [] }
+cc 728bba96845ce5777bd1d9302a3a263eeefd76b6bb7e8ce137909e42a46608d9 # shrinks to m = Input { player: 0, turn: 0, payload: [] }, idx = 0, val = 0
