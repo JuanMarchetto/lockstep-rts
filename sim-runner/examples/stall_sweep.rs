@@ -41,12 +41,12 @@ fn main() {
             peak[0] = peak[0].max(m0);
             peak[1] = peak[1].max(m1);
             peak_pile = peak_pile.max(central_pile(&sim, center, 16));
-            if decided < 0 {
-                if let Some(r) = sim.result() {
-                    decided = i64::from(t);
-                    result = Some(r);
-                    break;
-                }
+            if decided < 0
+                && let Some(r) = sim.result()
+            {
+                decided = i64::from(t);
+                result = Some(r);
+                break;
             }
         }
         let (m0, m1) = military_counts(&sim);

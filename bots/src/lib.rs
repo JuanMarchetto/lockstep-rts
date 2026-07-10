@@ -681,6 +681,16 @@ impl Bot {
         None
     }
 
+    // Walkable farms no longer block the grid, so nav_blocked alone would let
+    // the bot pave a new building over its own farm and waste it. Treat every
+    // building footprint (farms included) as occupied when siting.
+    fn covered_by_building(&self, sim: &Sim, tx: u16, ty: u16) -> bool {
+        sim.buildings_render().any(|(_, bt, _, a, _)| {
+            let (fw, fh) = self.data.building(bt).footprint;
+            tx >= a.x && tx < a.x + fw && ty >= a.y && ty < a.y + fh
+        })
+    }
+
     fn find_placement(&self, sim: &Sim, home: TilePos, size: (u16, u16)) -> Option<(u16, u16)> {
         for r in 4i32..18 {
             for dy in -r..=r {
@@ -701,7 +711,9 @@ impl Bot {
                         (0..size.0).all(|fx| {
                             let tx = x as u16 + fx;
                             let ty = y as u16 + fy;
-                            sim.terrain().tile(tx, ty) == Tile::Grass && !sim.nav_blocked(tx, ty)
+                            sim.terrain().tile(tx, ty) == Tile::Grass
+                                && !sim.nav_blocked(tx, ty)
+                                && !self.covered_by_building(sim, tx, ty)
                         })
                     });
                     if clear {

@@ -61,29 +61,58 @@ to the cap), GREEN after. Backed by the `stall_sweep` example run across a wider
 seed set to confirm the stall rate drops broadly and the flagship still resolves
 (no overfitting to the test seeds).
 
-## Fix C — chokepoint crowd pathing (sim-core, SIM_VERSION 12 → 13)
+## Fix C — pathing to buildings, and walkable farms (sim-core, SIM_VERSION 12 → 13)
 
-Make separation cooperate with the flow instead of fighting it, so a dense crowd
-still drains through a 1-tile gap.
+The documented "chokepoint crowd jam" was **mis-diagnosed**. A synthetic test —
+20 units ordered through a one-tile gap in a straight wall — funnels through
+fine under the current separation; a straight gap was never the failure. Tracing
+the frozen economies (seed 3: both sides pinned at `food = 65`, farms built but
+never harvested, villagers stuck in `DropOff` at a farm's far edge with a
+*reachable* path to the town center) exposed the real root cause:
 
-- Decompose the separation vector against the unit's flow direction. Keep the
-  component **perpendicular** to flow (lateral de-clumping, so units fan out to
-  find the gap) but damp or drop the component that **opposes** flow (kills the
-  exit-kickback that shoves the next-in-line back out of the throat).
-- Cap total separation magnitude to at most the flow step (unit speed), so the
-  crowd gradient can never exceed forward progress at the throat.
-- Fixed-point only: integer dot/projection (`>>16` truncating), the existing
-  `mag()` isqrt for magnitudes, no float. The bucket rebuild order, `for_each_near`
-  visit order, and `OFFSETS`/`DIRS` tie-breaks are unchanged — the determinism
-  contract holds. Every unit's per-tick trajectory changes, so `SIM_VERSION` is
-  bumped 12 → 13 and the golden + hashes regenerated in the same commit.
+- **The flow field to any building whose footprint is >= 3x3 is empty.** A unit
+  reaching a building targets `building_center`, whose tile for a 3x3 town center
+  is the fully-enclosed middle — all eight neighbours are blocked. `integrate()`
+  seeded only that one tile, so the field never expanded: cost `UNREACHABLE`
+  everywhere, `NO_DIR` everywhere. Units fell back to direct steering toward the
+  centre and wedged on any building between them and it. In an open field
+  (early game, base assault) direct steering happens to reach the rim; once the
+  base fills with buildings, workers on the far side of a farm can no longer
+  route back to the town-center drop-off. Food income dies, and with it the
+  whole game. This silently broke drop-off, build, and garrison pathing.
 
-**Tests.** A new sim test: a wall bisecting the map with a 1-tile gap, ~20 units
-ordered across it, ticked ~1500 — assert the group crosses (min group
-distance-to-goal falls below a threshold) — RED now (they knot), GREEN after.
-Plus a determinism assertion (two identical runs, identical state hash) and a
-`steer.rs` unit test that a follower behind a just-passed unit yields net-forward
-velocity along the flow.
+The fix, in two parts:
+
+1. **`integrate()` seeds the passable rim of a blocked goal region.** When the
+   goal tile is blocked, flood-fill its connected blocked region (bounded) and
+   seed every passable tile adjacent to it as a zero-cost source. Units then
+   flow to the nearest reachable edge of the building from anywhere. Fixed-point
+   / integer only; `OFFSETS` order and the bucket-queue Dijkstra are unchanged.
+2. **Farms are walkable.** A farm no longer blocks the grid: villagers gather
+   standing on the plot and never wedge against it returning to a drop-off.
+   Every other building still blocks. Because a walkable farm cannot be caught
+   by the nav check, `apply_build` gains an explicit footprint-overlap check:
+   you may pave over your **own** farm (it is razed and replaced, a deliberate
+   base reorganisation), but a solid building or an **enemy** farm blocks the
+   plot — an enemy farm must be harvested (the raid) or destroyed by attacking
+   it, never build-deleted for free. The bot's placement search treats every
+   building footprint (farms included) as occupied so it never wastes a farm.
+
+Every unit's trajectory changes, so `SIM_VERSION` is bumped 12 → 13 and the
+golden + hashes regenerated in the same commit.
+
+**Result (measured).** The economy unfreezes: peak armies rise from 1-6 to 5-9,
+bases actually fall (`bld[0,x]`), and formerly-frozen seeds resolve. The
+remaining stalls change character entirely — from "no army, nothing happens" to
+"war, base razed, but the winner never hunts the last stray villager", which is
+the closeout work in Fix A.
+
+**Tests.** `pathing`: integrating from the centre of a 3x3 blocked footprint
+gives outside tiles a real downhill step (RED before, GREEN after); the blocked
+1x1 rim-pull test updated to the zero-cost-rim behaviour. `sim-core`: a 20-unit
+crowd funnels through a one-tile gap (guards against regressing the mover);
+farm-walkability and own-farm-replace / enemy-farm-reject covered by the build
+and economy tests. Full-match golden regenerated and `verify`-clean.
 
 ## Fix D — transient bot garrison with decay (bots only)
 

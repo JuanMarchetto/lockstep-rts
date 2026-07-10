@@ -82,15 +82,54 @@ pub fn integrate(nav: &NavGrid, goal: (u16, u16)) -> IntegrationField {
         h,
         cost: Vec::new(),
     };
-    // A blocked goal (e.g. attacking a building) is still seeded: the field
-    // pulls units to its passable rim, where melee reach takes over.
-
     const WINDOW: usize = 4;
     let mut buckets: [Vec<u32>; WINDOW] = Default::default();
     let goal_idx = usize::from(goal.1) * usize::from(w) + usize::from(goal.0);
     cost[goal_idx] = 0;
-    buckets[0].push(goal_idx as u32);
-    let mut pending: usize = 1;
+    let mut pending: usize = 0;
+
+    // Seed the zero-cost sources. A passable goal is a single source. A blocked
+    // goal — a building footprint, a forest tile — has no interior a unit can
+    // stand on, so seed the passable rim of its connected blocked region
+    // instead. Without this a goal whose neighbours are all blocked (the centre
+    // of any >=3x3 building) integrates to an empty field and nothing can path
+    // to it: drop-off, build, garrison and base assaults all silently wedge.
+    if !nav.is_blocked(i32::from(goal.0), i32::from(goal.1)) {
+        buckets[0].push(goal_idx as u32);
+        pending = 1;
+    } else {
+        const MAX_REGION: usize = 512;
+        let mut region_seen = vec![false; n];
+        region_seen[goal_idx] = true;
+        let mut frontier = vec![goal_idx as u32];
+        let mut head = 0usize;
+        let mut visited = 0usize;
+        while head < frontier.len() && visited < MAX_REGION {
+            let ci = frontier[head] as usize;
+            head += 1;
+            visited += 1;
+            let cx = (ci % usize::from(w)) as i32;
+            let cy = (ci / usize::from(w)) as i32;
+            for (ox, oy) in OFFSETS {
+                let nx = cx + ox;
+                let ny = cy + oy;
+                if nx < 0 || ny < 0 || nx >= i32::from(w) || ny >= i32::from(h) {
+                    continue;
+                }
+                let ni = ny as usize * usize::from(w) + nx as usize;
+                if nav.is_blocked(nx, ny) {
+                    if !region_seen[ni] {
+                        region_seen[ni] = true;
+                        frontier.push(ni as u32);
+                    }
+                } else if cost[ni] != 0 {
+                    cost[ni] = 0;
+                    buckets[0].push(ni as u32);
+                    pending += 1;
+                }
+            }
+        }
+    }
     let mut current: u32 = 0;
 
     while pending > 0 {
@@ -231,13 +270,39 @@ mod tests {
 
     #[test]
     fn blocked_goal_still_pulls_its_rim() {
-        let nav = NavGrid::from_blocked_fn(3, 3, |x, y| x == 1 && y == 1);
-        let f = integrate(&nav, (1, 1));
-        assert_eq!(f.cost_at(1, 1), 0);
-        assert_eq!(f.cost_at(0, 1), COST_STRAIGHT, "rim is reachable");
+        // Blocked goal at the centre of a 5x5 so there are genuine outer tiles
+        // beyond the rim.
+        let nav = NavGrid::from_blocked_fn(5, 5, |x, y| x == 2 && y == 2);
+        let f = integrate(&nav, (2, 2));
+        assert_eq!(f.cost_at(2, 2), 0);
+        // The passable rim of a blocked goal is seeded as a zero-cost source so
+        // units path to the building edge (an interior tile is unstandable).
+        assert_eq!(f.cost_at(1, 2), 0, "rim is a zero-cost source");
         let flow = flow_from(&f, &nav);
-        let d = flow.dir_index_at(0, 0);
-        assert_ne!(d, NO_DIR, "outer tiles flow toward the rim");
+        // An outer tile two steps away has a real downhill step toward the rim.
+        assert_ne!(
+            flow.dir_index_at(0, 2),
+            NO_DIR,
+            "outer tiles flow toward the rim"
+        );
+        assert_eq!(f.cost_at(0, 2), COST_STRAIGHT, "outer tile is one step out");
+    }
+
+    #[test]
+    fn flow_reaches_a_3x3_building_from_outside() {
+        // A 3x3 blocked footprint (like a town center). Its center tile's eight
+        // neighbors are all blocked, so integrating from the center must still
+        // pull the outside world toward the building's passable rim.
+        let nav = NavGrid::from_blocked_fn(16, 16, |x, y| (5..=7).contains(&x) && (5..=7).contains(&y));
+        let f = integrate(&nav, (6, 6)); // center of the footprint
+        let flow = flow_from(&f, &nav);
+        // A unit standing well outside the building must have a downhill step.
+        assert_ne!(
+            flow.dir_index_at(2, 6),
+            NO_DIR,
+            "outside tile has no route to the building: flow field is empty"
+        );
+        assert_ne!(f.cost_at(2, 6), UNREACHABLE, "outside tile unreachable");
     }
 
     #[test]
