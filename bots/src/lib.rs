@@ -185,6 +185,13 @@ impl Bot {
                 .map(|(id, _)| *id)
                 .collect();
             let guard_empty = guard.is_empty();
+            if defending && guard_empty {
+                // Keep the shelter fresh for as long as the assault lasts, even
+                // after every nearby worker is already inside — garrisoned units
+                // drop out of the panic set, so a timer bumped only while workers
+                // are still exposed would dump them back into a live siege.
+                self.garrison_until = t + GARRISON_DECAY;
+            }
             if !guard_empty {
                 cmds.push(PlayerCommand {
                     player: me,
@@ -202,7 +209,6 @@ impl Bot {
                     // (released once the raid decays), so it never becomes the
                     // permanent turtle that stalled an earlier attempt — and
                     // rams now break a turtle regardless.
-                    self.garrison_until = t + GARRISON_DECAY;
                     cmds.push(PlayerCommand {
                         player: me,
                         kind: CommandKind::Garrison {

@@ -22,11 +22,11 @@ fn resolves_within(seed: u64, max_ticks: u32) -> Option<u32> {
     None
 }
 
-/// Seeds that ran to the tick cap with no winner before the E5 fixes — a frozen
-/// food economy (seed 3, 8: farm logistics wedged) or an age-up deadlock (seed
-/// 777: a contested army never reached wave_size, so the bot never banked for
-/// age II, never built rams, never closed out). Each now resolves.
-const FORMERLY_STALLING: [u64; 3] = [3, 777, 8];
+/// Seeds that ran to the tick cap with no winner before the E5 fixes: a frozen
+/// food economy (farm logistics wedged, both sides pinned at food=65) combined
+/// with the age-up deadlock that kept the bot from ever building the rams a
+/// closeout needs. Each now resolves comfortably.
+const FORMERLY_STALLING: [u64; 3] = [3, 8, 100];
 
 #[cfg_attr(debug_assertions, ignore = "full bot matches only in release")]
 #[test]
