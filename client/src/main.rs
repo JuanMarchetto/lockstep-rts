@@ -21,6 +21,8 @@ const PANEL_H: f32 = 116.0;
 const BTN: f32 = 36.0;
 const DEFAULT_SIGNAL: &str = "ws://127.0.0.1:9345";
 
+const VILLAGER_HELP: &str = "right-click move/gather/resume build   Q house W barracks E mill R range T tower F farm G wall";
+
 const PLAYER_COLORS: [Color; 2] = [GOLD, SKYBLUE];
 
 fn window_conf() -> Conf {
@@ -1788,7 +1790,7 @@ async fn main() {
         let help = if ui.selected_building.is_some() {
             "Q/W/E/R train   A age up   right-click rally"
         } else if !selected_villagers(&sim, &ui).is_empty() {
-            "right-click move/gather/resume build   Q house W barracks E mill R range T tower F farm"
+            VILLAGER_HELP
         } else if !ui.selection.is_empty() {
             "right-click move/attack   A attack-move   S stop   ctrl+1-4 group"
         } else {
@@ -1852,5 +1854,12 @@ mod tests {
         assert_eq!(x, MINIMAP_PX);
         assert_eq!(y, MINIMAP_PX);
         assert!(MINIMAP_PX + 12.0 <= PANEL_H);
+    }
+
+    #[test]
+    fn villager_help_lists_every_build_hotkey() {
+        for key in ["Q ", "W ", "E ", "R ", "T ", "F ", "G "] {
+            assert!(VILLAGER_HELP.contains(key), "missing hotkey {key}");
+        }
     }
 }
