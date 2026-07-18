@@ -36,7 +36,7 @@ Marginal cost ~zero: the determinism that lockstep already requires provides it.
 
 **E5 — match resolution** (SPEC-E5.md): army massing, crowd pathing and transient garrison, so bot-vs-bot matches end decisively. **E6 (partial)**: buildable walls (villager hotkey G); gates remain a draft in SPEC-E6.md. Current `SIM_VERSION`: 14.
 
-207 tests (plus 6 release-gated). Client polish: function-readable art (each unit carries its weapon), wheel zoom, hover tooltips, a clickable command panel, difficulty levels (`?bot=easy|hard`), and fresh random maps per solo game (`?seed=N` pins one). Pending: art identity (G-arte gate), audio, larger-army chokepoint pathing.
+210 tests (plus 6 release-gated). Client polish: function-readable art (each unit carries its weapon), wheel zoom, hover tooltips, a clickable command panel, difficulty levels (`?bot=easy|hard`), and fresh random maps per solo game (`?seed=N` pins one). Pending: art identity (G-arte gate), audio, larger-army chokepoint pathing.
 
 ## Workspace
 
