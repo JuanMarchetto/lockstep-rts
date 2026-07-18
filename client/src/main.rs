@@ -1867,6 +1867,9 @@ async fn main() {
 mod tests {
     use super::*;
 
+    // Asserts on constants by design: documents the panel-fit invariant so future edits to
+    // MINIMAP_PX/PANEL_H trip this test instead of silently breaking layout.
+    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn minimap_is_square_and_fits_the_panel() {
         let side = f32::from(MAP_SIDE);
