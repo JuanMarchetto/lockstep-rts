@@ -16,14 +16,13 @@ The game is the engine's demo, never the other way around.
 
 With a deterministic sim, a replay = seed + input log = a few KB. Everything below falls out for free:
 
-- Every match is a shareable link.
-- Scrub to any timestamp of any replay.
-- Live spectating by URL, no account.
-- No deep RTS has this; desktop games can't copy it.
+- A finished match is already a few-KB replay file (seed + inputs, hash-verified).
+- Roadmap: matches as shareable links, scrubbing to any timestamp, live spectating by URL.
+- No deep RTS ships this; desktop games can't copy it.
 
 Marginal cost ~zero: the determinism that lockstep already requires provides it.
 
-## Status (2026-07-10)
+## Status (2026-07-17)
 
 **Gate G1 closed**: identical `state_hash` tick by tick across native x86, wasmtime, Chrome, Firefox and Safari (CI matrix, all green).
 
@@ -35,7 +34,9 @@ Marginal cost ~zero: the determinism that lockstep already requires provides it.
 
 **E4 — economic and defensive depth** (SPEC-E4.md): farms (renewable food, so long matches no longer starve on finite berries) and garrison (units shelter in the town center or towers; an occupied town center fires back). Both reuse the existing resource and combat paths, each with its own SIM_VERSION bump and regenerated golden.
 
-210+ tests. Client polish: function-readable art (each unit carries its weapon), wheel zoom, hover tooltips, a clickable command panel, difficulty levels (`?bot=easy|hard`), and fresh random maps per solo game (`?seed=N` pins one). Pending: art identity (G-arte gate), audio, bot garrison AI, larger-army chokepoint pathing.
+**E5 — match resolution** (SPEC-E5.md): army massing, crowd pathing and transient garrison, so bot-vs-bot matches end decisively. **E6 (partial)**: buildable walls (villager hotkey G); gates remain a draft in SPEC-E6.md. Current `SIM_VERSION`: 14.
+
+207 tests (plus 6 release-gated). Client polish: function-readable art (each unit carries its weapon), wheel zoom, hover tooltips, a clickable command panel, difficulty levels (`?bot=easy|hard`), and fresh random maps per solo game (`?seed=N` pins one). Pending: art identity (G-arte gate), audio, larger-army chokepoint pathing.
 
 ## Workspace
 
@@ -61,6 +62,8 @@ Marginal cost ~zero: the determinism that lockstep already requires provides it.
 | `SPEC-E2.md` | E2: the lockstep crate — turns, wire protocol, Gate G3 |
 | `SPEC-E3.md` | E3: browser 1v1 over the WebSocket room relay |
 | `SPEC-E4.md` | E4: farms and garrison |
+| `SPEC-E5.md` | E5: match resolution — massing, crowd pathing, transient garrison |
+| `SPEC-E6.md` | E6 (draft): walls and gates — walls shipped, gates pending |
 
 Product/strategy design documents are maintained privately; technical specs are published per stage as they are implemented.
 
