@@ -49,6 +49,7 @@ struct Ui {
     zoom: f32,
     selected_resource: Option<(u16, u16)>,
     pending: Vec<PlayerCommand>,
+    show_debug: bool,
 }
 
 impl Ui {
@@ -64,6 +65,7 @@ impl Ui {
             zoom: 1.0,
             selected_resource: None,
             pending: Vec::new(),
+            show_debug: false,
         }
     }
 }
@@ -916,6 +918,16 @@ fn panel_info(sim: &Sim, data: &GameData, ui: &Ui) -> (String, String, String) {
     }
 }
 
+/// ?debug=1 in the browser query string enables the dev HUD line (tick and
+/// state hash) at startup; F3 toggles it at runtime either way.
+#[cfg(any(target_arch = "wasm32", test))]
+fn debug_flag(search: &str) -> bool {
+    search
+        .trim_start_matches('?')
+        .split('&')
+        .any(|p| p == "debug=1")
+}
+
 /// An explicit seed makes a map reproducible: --seed N natively, ?seed=N in
 /// the browser. Without one, solo games and hosted matches roll a fresh map.
 fn seed_config() -> Option<u64> {
@@ -1123,6 +1135,14 @@ async fn main() {
         .unwrap();
     let view_tiles = vec2(screen_width(), screen_height() - PANEL_H) / TILE_PX;
     let mut ui = Ui::new(start - view_tiles / 2.0);
+    #[cfg(target_arch = "wasm32")]
+    {
+        ui.show_debug = debug_flag(&net::location_search());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ui.show_debug = std::env::args().any(|a| a == "--debug");
+    }
     let mut prev: std::collections::BTreeMap<u32, Vec2Fx> = sim
         .units_render()
         .map(|(id, _, _, p)| (id.index, p))
@@ -1230,6 +1250,9 @@ async fn main() {
         if is_key_pressed(KeyCode::Escape) {
             ui.build_mode = None;
             ui.attack_move_mode = false;
+        }
+        if is_key_pressed(KeyCode::F3) {
+            ui.show_debug = !ui.show_debug;
         }
         if is_key_pressed(KeyCode::S) {
             ui.pending.push(PlayerCommand {
@@ -1797,23 +1820,18 @@ async fn main() {
             "left-click/drag select   1-4 recall group   arrows pan   wheel zoom"
         };
         draw_text(help, MINIMAP_PX + 16.0, view_h + 86.0, 18.0, GRAY);
-        draw_text(
-            format!(
-                "seed {}   tick {}   hash {:016x}{}",
-                seed,
+        let mut status = format!("seed {seed}");
+        if !bot_label.is_empty() {
+            status.push_str(&format!("   bot {bot_label}"));
+        }
+        if ui.show_debug {
+            status.push_str(&format!(
+                "   tick {}   hash {:016x}",
                 sim.tick_count(),
-                sim.state_hash(),
-                if bot_label.is_empty() {
-                    String::new()
-                } else {
-                    format!("   bot {bot_label}")
-                }
-            ),
-            MINIMAP_PX + 16.0,
-            view_h + 108.0,
-            16.0,
-            DARKGRAY,
-        );
+                sim.state_hash()
+            ));
+        }
+        draw_text(status, MINIMAP_PX + 16.0, view_h + 108.0, 16.0, DARKGRAY);
 
         if let Opponent::Remote(r) = &opponent {
             if let Some(msg) = &r.fault {
@@ -1861,5 +1879,13 @@ mod tests {
         for key in ["Q ", "W ", "E ", "R ", "T ", "F ", "G "] {
             assert!(VILLAGER_HELP.contains(key), "missing hotkey {key}");
         }
+    }
+
+    #[test]
+    fn debug_flag_parses_query() {
+        assert!(debug_flag("?debug=1"));
+        assert!(debug_flag("?seed=7&debug=1"));
+        assert!(!debug_flag("?seed=7"));
+        assert!(!debug_flag(""));
     }
 }
