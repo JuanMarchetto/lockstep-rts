@@ -16,7 +16,7 @@ const TILE_PX: f32 = 8.0;
 const TICK_DT: f32 = 1.0 / TICK_RATE as f32;
 const MAX_PENDING_TIME: f32 = 0.25;
 const CAM_SPEED: f32 = 480.0;
-const MINIMAP_PX: f32 = 160.0;
+const MINIMAP_PX: f32 = 100.0;
 const PANEL_H: f32 = 116.0;
 const BTN: f32 = 36.0;
 const DEFAULT_SIGNAL: &str = "ws://127.0.0.1:9345";
@@ -474,6 +474,11 @@ fn fog_texture(sim: &Sim, me: u8) -> Texture2D {
 fn world_of_mouse(ui: &Ui) -> Vec2 {
     let (mx, my) = mouse_position();
     vec2(mx, my) / (TILE_PX * ui.zoom) + ui.cam
+}
+
+fn minimap_pos(tile_x: f32, tile_y: f32, view_h: f32) -> (f32, f32) {
+    let scale = MINIMAP_PX / f32::from(MAP_SIDE);
+    (tile_x * scale, view_h + tile_y * scale)
 }
 
 fn own_unit_at(sim: &Sim, me: u8, w: Vec2) -> Option<SlotId> {
@@ -1662,39 +1667,30 @@ async fn main() {
             view_h,
             WHITE,
             DrawTextureParams {
-                dest_size: Some(vec2(MINIMAP_PX, MINIMAP_PX * 0.55)),
+                dest_size: Some(vec2(MINIMAP_PX, MINIMAP_PX)),
                 ..Default::default()
             },
         );
         for (_, _, pl, a, _) in sim.buildings_render() {
             if sim.is_explored(me, a.x, a.y) {
-                draw_rectangle(
-                    f32::from(a.x) * scale,
-                    view_h + f32::from(a.y) * scale * 0.55,
-                    3.0,
-                    3.0,
-                    PLAYER_COLORS[usize::from(pl)],
-                );
+                let (bx, by) = minimap_pos(f32::from(a.x), f32::from(a.y), view_h);
+                draw_rectangle(bx, by, 3.0, 3.0, PLAYER_COLORS[usize::from(pl)]);
             }
         }
         for (_, _, pl, pos) in sim.units_render() {
             let (tx, ty) = tile_of(pos);
             if pl == me || sim.is_visible(me, tx, ty) {
                 let p = fxv(pos);
-                draw_rectangle(
-                    p.x * scale,
-                    view_h + p.y * scale * 0.55,
-                    2.0,
-                    2.0,
-                    PLAYER_COLORS[usize::from(pl)],
-                );
+                let (ux, uy) = minimap_pos(p.x, p.y, view_h);
+                draw_rectangle(ux, uy, 2.0, 2.0, PLAYER_COLORS[usize::from(pl)]);
             }
         }
+        let (cam_x, cam_y) = minimap_pos(ui.cam.x, ui.cam.y, view_h);
         draw_rectangle_lines(
-            ui.cam.x * scale,
-            view_h + ui.cam.y * scale * 0.55,
+            cam_x,
+            cam_y,
             view_tiles.x * scale,
-            view_tiles.y * scale * 0.55,
+            view_tiles.y * scale,
             1.0,
             WHITE,
         );
@@ -1842,5 +1838,19 @@ async fn main() {
         }
 
         next_frame().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimap_is_square_and_fits_the_panel() {
+        let side = f32::from(MAP_SIDE);
+        let (x, y) = minimap_pos(side, side, 0.0);
+        assert_eq!(x, MINIMAP_PX);
+        assert_eq!(y, MINIMAP_PX);
+        assert!(MINIMAP_PX + 12.0 <= PANEL_H);
     }
 }
