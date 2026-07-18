@@ -87,3 +87,7 @@ For browsers: serve `dist/` and open `http://localhost:PORT/` (add `?room=a1` in
 2. Art identity decision (G-arte gate), then client polish.
 3. Publish `lockstep` to crates.io once the API survives a second consumer.
 4. WebRTC datachannel transport (swap behind the same `Transport` trait).
+
+## License
+
+Dual-licensed under MIT or Apache-2.0, at your option. See LICENSE-MIT and LICENSE-APACHE.
