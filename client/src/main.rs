@@ -1,3 +1,5 @@
+mod objectives;
+
 use std::collections::VecDeque;
 
 use bots::{Bot, BotProfile};
