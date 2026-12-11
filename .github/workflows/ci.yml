@@ -40,7 +40,7 @@ jobs:
           - browser: firefox
             os: ubuntu-latest
           - browser: safari
-            os: macos-15
+            os: macos-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
