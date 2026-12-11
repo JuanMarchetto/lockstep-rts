@@ -5,3 +5,4 @@
 
 # internal design docs — never commit
 /docs/internal/
+.superpowers/

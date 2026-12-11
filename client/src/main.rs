@@ -1,3 +1,5 @@
+mod objectives;
+
 use std::collections::VecDeque;
 
 use bots::{Bot, BotProfile};
@@ -16,10 +18,12 @@ const TILE_PX: f32 = 8.0;
 const TICK_DT: f32 = 1.0 / TICK_RATE as f32;
 const MAX_PENDING_TIME: f32 = 0.25;
 const CAM_SPEED: f32 = 480.0;
-const MINIMAP_PX: f32 = 160.0;
+const MINIMAP_PX: f32 = 100.0;
 const PANEL_H: f32 = 116.0;
 const BTN: f32 = 36.0;
 const DEFAULT_SIGNAL: &str = "ws://127.0.0.1:9345";
+
+const VILLAGER_HELP: &str = "right-click move/gather/resume build   Q house W barracks E mill R range T tower F farm G wall";
 
 const PLAYER_COLORS: [Color; 2] = [GOLD, SKYBLUE];
 
@@ -47,6 +51,7 @@ struct Ui {
     zoom: f32,
     selected_resource: Option<(u16, u16)>,
     pending: Vec<PlayerCommand>,
+    show_debug: bool,
 }
 
 impl Ui {
@@ -62,6 +67,7 @@ impl Ui {
             zoom: 1.0,
             selected_resource: None,
             pending: Vec::new(),
+            show_debug: false,
         }
     }
 }
@@ -474,6 +480,11 @@ fn fog_texture(sim: &Sim, me: u8) -> Texture2D {
 fn world_of_mouse(ui: &Ui) -> Vec2 {
     let (mx, my) = mouse_position();
     vec2(mx, my) / (TILE_PX * ui.zoom) + ui.cam
+}
+
+fn minimap_pos(tile_x: f32, tile_y: f32, view_h: f32) -> (f32, f32) {
+    let scale = MINIMAP_PX / f32::from(MAP_SIDE);
+    (tile_x * scale, view_h + tile_y * scale)
 }
 
 fn own_unit_at(sim: &Sim, me: u8, w: Vec2) -> Option<SlotId> {
@@ -909,6 +920,16 @@ fn panel_info(sim: &Sim, data: &GameData, ui: &Ui) -> (String, String, String) {
     }
 }
 
+/// ?debug=1 in the browser query string enables the dev HUD line (tick and
+/// state hash) at startup; F3 toggles it at runtime either way.
+#[cfg(any(target_arch = "wasm32", test))]
+fn debug_flag(search: &str) -> bool {
+    search
+        .trim_start_matches('?')
+        .split('&')
+        .any(|p| p == "debug=1")
+}
+
 /// An explicit seed makes a map reproducible: --seed N natively, ?seed=N in
 /// the browser. Without one, solo games and hosted matches roll a fresh map.
 fn seed_config() -> Option<u64> {
@@ -1116,6 +1137,14 @@ async fn main() {
         .unwrap();
     let view_tiles = vec2(screen_width(), screen_height() - PANEL_H) / TILE_PX;
     let mut ui = Ui::new(start - view_tiles / 2.0);
+    #[cfg(target_arch = "wasm32")]
+    {
+        ui.show_debug = debug_flag(&net::location_search());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ui.show_debug = std::env::args().any(|a| a == "--debug");
+    }
     let mut prev: std::collections::BTreeMap<u32, Vec2Fx> = sim
         .units_render()
         .map(|(id, _, _, p)| (id.index, p))
@@ -1223,6 +1252,9 @@ async fn main() {
         if is_key_pressed(KeyCode::Escape) {
             ui.build_mode = None;
             ui.attack_move_mode = false;
+        }
+        if is_key_pressed(KeyCode::F3) {
+            ui.show_debug = !ui.show_debug;
         }
         if is_key_pressed(KeyCode::S) {
             ui.pending.push(PlayerCommand {
@@ -1662,39 +1694,30 @@ async fn main() {
             view_h,
             WHITE,
             DrawTextureParams {
-                dest_size: Some(vec2(MINIMAP_PX, MINIMAP_PX * 0.55)),
+                dest_size: Some(vec2(MINIMAP_PX, MINIMAP_PX)),
                 ..Default::default()
             },
         );
         for (_, _, pl, a, _) in sim.buildings_render() {
             if sim.is_explored(me, a.x, a.y) {
-                draw_rectangle(
-                    f32::from(a.x) * scale,
-                    view_h + f32::from(a.y) * scale * 0.55,
-                    3.0,
-                    3.0,
-                    PLAYER_COLORS[usize::from(pl)],
-                );
+                let (bx, by) = minimap_pos(f32::from(a.x), f32::from(a.y), view_h);
+                draw_rectangle(bx, by, 3.0, 3.0, PLAYER_COLORS[usize::from(pl)]);
             }
         }
         for (_, _, pl, pos) in sim.units_render() {
             let (tx, ty) = tile_of(pos);
             if pl == me || sim.is_visible(me, tx, ty) {
                 let p = fxv(pos);
-                draw_rectangle(
-                    p.x * scale,
-                    view_h + p.y * scale * 0.55,
-                    2.0,
-                    2.0,
-                    PLAYER_COLORS[usize::from(pl)],
-                );
+                let (ux, uy) = minimap_pos(p.x, p.y, view_h);
+                draw_rectangle(ux, uy, 2.0, 2.0, PLAYER_COLORS[usize::from(pl)]);
             }
         }
+        let (cam_x, cam_y) = minimap_pos(ui.cam.x, ui.cam.y, view_h);
         draw_rectangle_lines(
-            ui.cam.x * scale,
-            view_h + ui.cam.y * scale * 0.55,
+            cam_x,
+            cam_y,
             view_tiles.x * scale,
-            view_tiles.y * scale * 0.55,
+            view_tiles.y * scale,
             1.0,
             WHITE,
         );
@@ -1792,30 +1815,25 @@ async fn main() {
         let help = if ui.selected_building.is_some() {
             "Q/W/E/R train   A age up   right-click rally"
         } else if !selected_villagers(&sim, &ui).is_empty() {
-            "right-click move/gather/resume build   Q house W barracks E mill R range T tower F farm"
+            VILLAGER_HELP
         } else if !ui.selection.is_empty() {
             "right-click move/attack   A attack-move   S stop   ctrl+1-4 group"
         } else {
             "left-click/drag select   1-4 recall group   arrows pan   wheel zoom"
         };
         draw_text(help, MINIMAP_PX + 16.0, view_h + 86.0, 18.0, GRAY);
-        draw_text(
-            format!(
-                "seed {}   tick {}   hash {:016x}{}",
-                seed,
+        let mut status = format!("seed {seed}");
+        if !bot_label.is_empty() {
+            status.push_str(&format!("   bot {bot_label}"));
+        }
+        if ui.show_debug {
+            status.push_str(&format!(
+                "   tick {}   hash {:016x}",
                 sim.tick_count(),
-                sim.state_hash(),
-                if bot_label.is_empty() {
-                    String::new()
-                } else {
-                    format!("   bot {bot_label}")
-                }
-            ),
-            MINIMAP_PX + 16.0,
-            view_h + 108.0,
-            16.0,
-            DARKGRAY,
-        );
+                sim.state_hash()
+            ));
+        }
+        draw_text(status, MINIMAP_PX + 16.0, view_h + 108.0, 16.0, DARKGRAY);
 
         if let Opponent::Remote(r) = &opponent {
             if let Some(msg) = &r.fault {
@@ -1842,5 +1860,37 @@ async fn main() {
         }
 
         next_frame().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Asserts on constants by design: documents the panel-fit invariant so future edits to
+    // MINIMAP_PX/PANEL_H trip this test instead of silently breaking layout.
+    #[allow(clippy::assertions_on_constants)]
+    #[test]
+    fn minimap_is_square_and_fits_the_panel() {
+        let side = f32::from(MAP_SIDE);
+        let (x, y) = minimap_pos(side, side, 0.0);
+        assert_eq!(x, MINIMAP_PX);
+        assert_eq!(y, MINIMAP_PX);
+        assert!(MINIMAP_PX + 12.0 <= PANEL_H);
+    }
+
+    #[test]
+    fn villager_help_lists_every_build_hotkey() {
+        for key in ["Q ", "W ", "E ", "R ", "T ", "F ", "G "] {
+            assert!(VILLAGER_HELP.contains(key), "missing hotkey {key}");
+        }
+    }
+
+    #[test]
+    fn debug_flag_parses_query() {
+        assert!(debug_flag("?debug=1"));
+        assert!(debug_flag("?seed=7&debug=1"));
+        assert!(!debug_flag("?seed=7"));
+        assert!(!debug_flag(""));
     }
 }

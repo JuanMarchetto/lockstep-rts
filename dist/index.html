@@ -3,7 +3,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>lockstep-rts e0</title>
+    <title>Lockstep RTS - browser RTS, no install</title>
     <style>
         html, body, canvas {
             margin: 0;
@@ -15,9 +15,15 @@
             background: #181a1b;
             z-index: 0;
         }
+        #loading {
+            position: absolute; z-index: 1; top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            color: #9aa0a6; font: 16px system-ui, sans-serif;
+        }
     </style>
 </head>
 <body>
+    <div id="loading">Loading game (~1 MB)...</div>
     <canvas id="glcanvas" tabindex="1"></canvas>
     <!-- Vendored from macroquad (MIT OR Apache-2.0): github.com/not-fl3/macroquad/blob/master/js/mq_js_bundle.js -->
     <script src="mq_js_bundle.js"></script>
@@ -27,6 +33,12 @@
         document.getElementById("glcanvas")
             .addEventListener("contextmenu", (e) => e.preventDefault());
         load("client.wasm");
+        const loadPoll = setInterval(() => {
+            if (window.wasm_exports) {
+                document.getElementById("loading").remove();
+                clearInterval(loadPoll);
+            }
+        }, 100);
     </script>
 </body>
 </html>
